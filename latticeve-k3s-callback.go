@@ -1,0 +1,202 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+const (
+	mmdsBase       = "http://169.254.169.254"
+	kubeconfigPath = "/etc/rancher/k3s/k3s.yaml"
+)
+
+var (
+	mmdsToken        string
+	mmdsTokenExpires time.Time
+)
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.Println("latticeve-k3s-callback started")
+
+	mmdsClient := &http.Client{Timeout: 5 * time.Second}
+
+	role, err := waitMMDS(mmdsClient, "role", 120*time.Second)
+	if err != nil {
+		log.Fatalf("role unavailable: %v", err)
+	}
+	if role != "server" {
+		log.Printf("role=%q does not post kubeconfig, exiting", role)
+		return
+	}
+
+	deadline := time.Now().Add(30 * time.Minute)
+	var callbackClient *http.Client
+	for attempt := 1; time.Now().Before(deadline); attempt++ {
+		callback, cbErr := mmds(mmdsClient, "callback")
+		token, tokErr := mmds(mmdsClient, "callback_token")
+		if cbErr != nil || tokErr != nil || callback == "" || token == "" {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		if err := validateCallbackURL(callback); err != nil {
+			log.Fatalf("invalid callback URL: %v", err)
+		}
+		if callbackClient == nil {
+			caPEM, caErr := mmds(mmdsClient, "controller_ca")
+			if caErr != nil || strings.TrimSpace(caPEM) == "" {
+				time.Sleep(2 * time.Second)
+				continue
+			}
+			client, err := newHTTPSClient(caPEM)
+			if err != nil {
+				log.Fatalf("invalid controller CA from MMDS: %v", err)
+			}
+			callbackClient = client
+		}
+		kubeconfig, err := os.ReadFile(kubeconfigPath)
+		if err != nil || len(bytes.TrimSpace(kubeconfig)) == 0 {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		if err := postKubeconfig(callbackClient, callback, token, kubeconfig); err != nil {
+			log.Printf("attempt=%d post failed: %v", attempt, err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		log.Printf("attempt=%d kubeconfig callback posted successfully", attempt)
+		return
+	}
+	log.Fatal("timed out waiting to post kubeconfig")
+}
+
+func waitMMDS(client *http.Client, key string, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if val, err := mmds(client, key); err == nil && val != "" {
+			return val, nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return "", fmt.Errorf("timed out waiting for %s", key)
+}
+
+func mmds(client *http.Client, key string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mmdsBase+"/"+key, nil)
+	if err != nil {
+		return "", err
+	}
+	if token := fetchMMDSToken(client); token != "" {
+		req.Header.Set("X-metadata-token", token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("mmds %s returned %s", key, resp.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	raw := strings.TrimSpace(string(b))
+	var decoded string
+	if err := json.Unmarshal([]byte(raw), &decoded); err == nil {
+		return decoded, nil
+	}
+	return strings.Trim(raw, `"`), nil
+}
+
+func fetchMMDSToken(client *http.Client) string {
+	if mmdsToken != "" && time.Now().Before(mmdsTokenExpires) {
+		return mmdsToken
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, mmdsBase+"/latest/api/token", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("X-metadata-token-ttl-seconds", "21600")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return ""
+	}
+	token := strings.TrimSpace(string(b))
+	if token != "" {
+		mmdsToken = token
+		mmdsTokenExpires = time.Now().Add(350 * time.Minute)
+	}
+	return token
+}
+
+func validateCallbackURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("parse callback URL: %w", err)
+	}
+	if u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("callback URL must use https")
+	}
+	return nil
+}
+
+func newHTTPSClient(caPEM string) (*http.Client, error) {
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(caPEM)) {
+		return nil, fmt.Errorf("controller CA PEM contains no certificates")
+	}
+	return &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    roots,
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}, nil
+}
+
+func postKubeconfig(client *http.Client, callback, token string, kubeconfig []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, callback, bytes.NewReader(kubeconfig))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Cluster-Token", token)
+	req.Header.Set("Content-Type", "application/yaml")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("controller returned %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}

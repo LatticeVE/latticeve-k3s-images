@@ -1,0 +1,204 @@
+#!/bin/bash
+set -euo pipefail
+
+MMDS_BASE="http://169.254.169.254"
+MMDS_TOKEN_TTL=21600
+mmds_token=""
+mmds_token_expires=0
+
+refresh_mmds_token() {
+    local now token
+    now=$(date +%s 2>/dev/null || echo 0)
+    if [ -n "$mmds_token" ] && [ "$now" -lt "$mmds_token_expires" ]; then
+        return 0
+    fi
+    token=$(curl -fsS --connect-timeout 2 --max-time 3 -X PUT \
+        -H "X-metadata-token-ttl-seconds: $MMDS_TOKEN_TTL" \
+        "$MMDS_BASE/latest/api/token" 2>/dev/null || true)
+    if [ -n "$token" ]; then
+        mmds_token="$token"
+        mmds_token_expires=$((now + MMDS_TOKEN_TTL - 600))
+        return 0
+    fi
+    return 1
+}
+
+mmds() {
+    local key="$1"
+    refresh_mmds_token || true
+    if [ -n "$mmds_token" ]; then
+        curl -fsS --connect-timeout 2 --max-time 3 \
+            -H "X-metadata-token: $mmds_token" "$MMDS_BASE/$key" 2>/dev/null | tr -d '"' || true
+    else
+        curl -fsS --connect-timeout 2 --max-time 3 "$MMDS_BASE/$key" 2>/dev/null | tr -d '"' || true
+    fi
+}
+
+mmds_retry() {
+    local key="$1" value=""
+    for _ in 1 2 3; do
+        value=$(mmds "$key")
+        if [ -n "$value" ]; then
+            printf '%s' "$value"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+mmds_optional() {
+    local key="$1" out status body
+    for _ in 1 2 3; do
+        refresh_mmds_token || true
+        if [ -n "$mmds_token" ]; then
+            out=$(curl -sS --connect-timeout 2 --max-time 3 -w '\n%{http_code}' \
+                -H "X-metadata-token: $mmds_token" "$MMDS_BASE/$key" 2>/dev/null) || { sleep 1; continue; }
+        else
+            out=$(curl -sS --connect-timeout 2 --max-time 3 -w '\n%{http_code}' "$MMDS_BASE/$key" 2>/dev/null) || { sleep 1; continue; }
+        fi
+        status=${out##*$'\n'}
+        body=${out%$'\n'*}
+        case "$status" in
+            200)
+                printf '%s' "$body" | tr -d '"'
+                return 0
+                ;;
+            404)
+                return 0
+                ;;
+            401)
+                mmds_token=""
+                mmds_token_expires=0
+                ;;
+        esac
+        sleep 1
+    done
+    return 1
+}
+
+shell_quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
+if [ -x /usr/sbin/resize2fs ]; then
+    /usr/sbin/resize2fs /dev/vda || true
+elif [ -x /sbin/resize2fs ]; then
+    /sbin/resize2fs /dev/vda || true
+fi
+
+ip link set lo up 2>/dev/null || true
+ip link set eth0 up 2>/dev/null || true
+ip route replace 169.254.169.254/32 dev eth0 2>/dev/null || true
+mkdir -p /sys/fs/bpf
+mountpoint -q /sys/fs/bpf || mount -t bpf bpffs /sys/fs/bpf || true
+
+role=""
+role_deadline=$(( $(date +%s) + 180 ))
+while [ "$(date +%s)" -lt "$role_deadline" ]; do
+    role=$(mmds role)
+    [ -n "$role" ] && break
+    sleep 2
+done
+if [ "$role" != "server" ] && [ "$role" != "agent" ]; then
+    echo "invalid or missing MMDS role: $role" >&2
+    exit 1
+fi
+
+desired_version=$(mmds_retry k3s_version) || {
+    echo "missing MMDS k3s_version" >&2
+    exit 1
+}
+installed_version=$(/usr/local/bin/k3s --version 2>/dev/null | sed -n 's/^k3s version \([^ (]*\).*/\1/p' | head -n1 || true)
+if [ -z "$installed_version" ] || [ "$installed_version" != "$desired_version" ]; then
+    echo "k3s version mismatch: image has '${installed_version:-unknown}', cluster expects '$desired_version'" >&2
+    exit 1
+fi
+
+token=$(mmds_retry token) || {
+    echo "missing MMDS token" >&2
+    exit 1
+}
+server=$(mmds_optional server) || {
+    echo "MMDS server metadata unavailable" >&2
+    exit 1
+}
+cni=$(mmds_retry cni) || {
+    echo "missing MMDS cni" >&2
+    exit 1
+}
+nn=$(mmds_optional node_name || true)
+init=$(mmds_optional init || true)
+tlssan=$(mmds_optional tls_san || true)
+
+if [ -n "$nn" ]; then
+    hostname "$nn" 2>/dev/null || echo "$nn" > /proc/sys/kernel/hostname
+    echo "$nn" > /etc/hostname
+fi
+
+gw=$(ip route | awk '/default/{print $3; exit}')
+{
+    [ -n "$gw" ] && echo "nameserver $gw"
+    echo "nameserver 1.1.1.1"
+    echo "nameserver 8.8.8.8"
+} > /etc/resolv.conf
+
+mkdir -p /etc/rancher/k3s /var/log /run/k3s
+printf '%s' "$token" > /run/k3s/token
+chmod 0600 /run/k3s/token
+
+# Default to Cilium (eBPF kube-proxy replacement); flannel remains opt-in.
+proxy_arg=""
+if [ "$cni" = "flannel" ]; then
+    fb="--flannel-backend=host-gw"
+    if command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1; then
+        proxy_arg="--kube-proxy-arg=proxy-mode=nftables"
+    fi
+elif [ "$cni" = "cilium" ]; then
+    fb="--flannel-backend=none --disable-network-policy --disable-kube-proxy"
+else
+    echo "unsupported MMDS cni: $cni" >&2
+    exit 1
+fi
+
+nnarg=""
+[ -n "$nn" ] && nnarg="--node-name $(shell_quote "$nn")"
+sanargs=""
+for s in $tlssan; do
+    sanargs="$sanargs --tls-san $(shell_quote "$s")"
+done
+
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+tmp_run=$(mktemp /run/k3s/run.XXXXXX)
+trap 'rm -f "$tmp_run"' EXIT
+if [ "$role" = "server" ]; then
+    mode=""
+    if [ "$init" = "1" ]; then
+        mode="--cluster-init"
+    elif [ -n "$server" ]; then
+        mode="--server $(shell_quote "$server")"
+    else
+        echo "server node has neither init=1 nor server URL in MMDS" >&2
+        exit 1
+    fi
+    cat > "$tmp_run" <<EOF
+#!/bin/sh
+exec /usr/local/bin/k3s server $mode --token-file /run/k3s/token --write-kubeconfig-mode 600 $fb $nnarg $sanargs $proxy_arg --disable=traefik --disable=local-storage --disable=servicelb
+EOF
+else
+    if [ -z "$server" ]; then
+        echo "agent node is missing server URL in MMDS" >&2
+        exit 1
+    fi
+    server_arg=$(shell_quote "$server")
+    cat > "$tmp_run" <<EOF
+#!/bin/sh
+exec /usr/local/bin/k3s agent --token-file /run/k3s/token --server $server_arg $nnarg $proxy_arg
+EOF
+fi
+chmod 0700 "$tmp_run"
+mv -f "$tmp_run" /run/k3s/run
+trap - EXIT

@@ -1,0 +1,153 @@
+#!/bin/bash
+set -euo pipefail
+
+MMDS_BASE="http://169.254.169.254"
+MMDS_TOKEN_TTL=21600
+mmds_token=""
+mmds_token_expires=0
+
+refresh_mmds_token() {
+    local now token
+    now=$(date +%s 2>/dev/null || echo 0)
+    if [ -n "$mmds_token" ] && [ "$now" -lt "$mmds_token_expires" ]; then
+        return 0
+    fi
+    token=$(curl -fsS --connect-timeout 2 --max-time 3 -X PUT \
+        -H "X-metadata-token-ttl-seconds: $MMDS_TOKEN_TTL" \
+        "$MMDS_BASE/latest/api/token" 2>/dev/null || true)
+    if [ -n "$token" ]; then
+        mmds_token="$token"
+        mmds_token_expires=$((now + MMDS_TOKEN_TTL - 600))
+        return 0
+    fi
+    return 1
+}
+
+mmds() {
+    local key="$1"
+    refresh_mmds_token || true
+    if [ -n "$mmds_token" ]; then
+        curl -fsS --connect-timeout 2 --max-time 3 \
+            -H "X-metadata-token: $mmds_token" "$MMDS_BASE/$key" 2>/dev/null | tr -d '"' || true
+    else
+        curl -fsS --connect-timeout 2 --max-time 3 "$MMDS_BASE/$key" 2>/dev/null | tr -d '"' || true
+    fi
+}
+
+mmds_retry() {
+    local key="$1" value=""
+    for _ in 1 2 3; do
+        value=$(mmds "$key")
+        if [ -n "$value" ]; then
+            printf '%s' "$value"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+mmds_optional() {
+    local key="$1" out status body
+    for _ in 1 2 3; do
+        refresh_mmds_token || true
+        if [ -n "$mmds_token" ]; then
+            out=$(curl -sS --connect-timeout 2 --max-time 3 -w '\n%{http_code}' \
+                -H "X-metadata-token: $mmds_token" "$MMDS_BASE/$key" 2>/dev/null) || { sleep 1; continue; }
+        else
+            out=$(curl -sS --connect-timeout 2 --max-time 3 -w '\n%{http_code}' "$MMDS_BASE/$key" 2>/dev/null) || { sleep 1; continue; }
+        fi
+        status=${out##*$'\n'}
+        body=${out%$'\n'*}
+        case "$status" in
+            200)
+                printf '%s' "$body" | tr -d '"'
+                return 0
+                ;;
+            404)
+                return 0
+                ;;
+            401)
+                mmds_token=""
+                mmds_token_expires=0
+                ;;
+        esac
+        sleep 1
+    done
+    return 1
+}
+
+role=$(mmds_retry role) || {
+    echo "missing MMDS role" >&2
+    exit 1
+}
+if [ "$role" != "server" ]; then
+    exit 0
+fi
+
+cni=$(mmds_retry cni) || {
+    echo "missing MMDS cni" >&2
+    exit 1
+}
+if [ "$cni" != "cilium" ]; then
+    exit 0
+fi
+init=$(mmds_optional init) || {
+    echo "MMDS init metadata unavailable" >&2
+    exit 1
+}
+if [ "$init" != "1" ]; then
+    exit 0
+fi
+
+node_ip=$(mmds_retry node_ip || true)
+if [ -z "$node_ip" ]; then
+    node_ip=$(ip -4 -o addr show dev eth0 | awk '{split($4,a,"/"); print a[1]; exit}')
+fi
+if [ -z "$node_ip" ]; then
+    echo "unable to determine node_ip for cilium k8sServiceHost" >&2
+    exit 1
+fi
+
+if [ ! -s /usr/local/share/latticeve/cilium.tgz ]; then
+    echo "missing Cilium chart /usr/local/share/latticeve/cilium.tgz" >&2
+    exit 1
+fi
+
+ready=0
+for _ in $(seq 1 150); do
+    if [ -s /etc/rancher/k3s/k3s.yaml ] && /usr/local/bin/kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml get --raw /readyz >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 2
+done
+if [ "$ready" != "1" ]; then
+    echo "timed out waiting for /etc/rancher/k3s/k3s.yaml and k3s /readyz" >&2
+    exit 1
+fi
+
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+helm_ok=0
+for attempt in 1 2; do
+    if /usr/local/bin/helm upgrade --install cilium \
+        /usr/local/share/latticeve/cilium.tgz \
+        --namespace kube-system \
+        --timeout 2m \
+        --set kubeProxyReplacement=true \
+        --set k8sServiceHost="$node_ip" \
+        --set k8sServicePort=6443 \
+        --set operator.replicas=1 \
+        --set ipam.mode=cluster-pool \
+        --set ipam.operator.clusterPoolIPv4PodCIDRList='{10.42.0.0/16}' \
+        --set ipam.operator.clusterPoolIPv4MaskSize=24; then
+        helm_ok=1
+        break
+    fi
+    echo "cilium helm install attempt ${attempt} failed" >&2
+    sleep 5
+done
+if [ "$helm_ok" != "1" ]; then
+    echo "cilium helm install failed after retries" >&2
+    exit 1
+fi
