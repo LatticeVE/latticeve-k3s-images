@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -24,6 +25,7 @@ const (
 var (
 	mmdsToken        string
 	mmdsTokenExpires time.Time
+	errMMDSNotFound  = errors.New("mmds key not found")
 )
 
 func main() {
@@ -55,15 +57,23 @@ func main() {
 		}
 		if callbackClient == nil {
 			caPEM, caErr := mmds(mmdsClient, "controller_ca")
-			if caErr != nil || strings.TrimSpace(caPEM) == "" {
+			if errors.Is(caErr, errMMDSNotFound) {
+				log.Println("controller_ca not set in MMDS; using system CA bundle")
+				client, err := newHTTPSClient("")
+				if err != nil {
+					log.Fatalf("initialize system HTTPS client: %v", err)
+				}
+				callbackClient = client
+			} else if caErr != nil {
 				time.Sleep(2 * time.Second)
 				continue
+			} else {
+				client, err := newHTTPSClient(caPEM)
+				if err != nil {
+					log.Fatalf("invalid controller CA from MMDS: %v", err)
+				}
+				callbackClient = client
 			}
-			client, err := newHTTPSClient(caPEM)
-			if err != nil {
-				log.Fatalf("invalid controller CA from MMDS: %v", err)
-			}
-			callbackClient = client
 		}
 		kubeconfig, err := os.ReadFile(kubeconfigPath)
 		if err != nil || len(bytes.TrimSpace(kubeconfig)) == 0 {
@@ -107,6 +117,9 @@ func mmds(client *http.Client, key string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", errMMDSNotFound
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("mmds %s returned %s", key, resp.Status)
 	}
@@ -165,9 +178,14 @@ func validateCallbackURL(raw string) error {
 }
 
 func newHTTPSClient(caPEM string) (*http.Client, error) {
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM([]byte(caPEM)) {
-		return nil, fmt.Errorf("controller CA PEM contains no certificates")
+	roots, err := x509.SystemCertPool()
+	if err != nil || roots == nil {
+		roots = x509.NewCertPool()
+	}
+	if trimmed := strings.TrimSpace(caPEM); trimmed != "" {
+		if !roots.AppendCertsFromPEM([]byte(trimmed)) {
+			return nil, fmt.Errorf("controller CA PEM contains no certificates")
+		}
 	}
 	return &http.Client{
 		Timeout: 10 * time.Second,
