@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Check shell scripts
+        run: |
+          bash -n build-almalinux10.sh build-kernel.sh generate-manifest.sh k3s-bootstrap cilium-bootstrap
+          shellcheck -S warning build-almalinux10.sh build-kernel.sh generate-manifest.sh k3s-bootstrap cilium-bootstrap
+
+      - name: Vet and cross-compile callback binary
+        run: |
+          go vet latticeve-k3s-callback.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/latticeve-k3s-callback latticeve-k3s-callback.go
+
+      - name: Smoke-test generate-manifest.sh
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          truncate -s 512 "$tmp/rootfs.ext4"
+          printf 'dummy-kernel' > "$tmp/vmlinux"
+          K3S_VERSION="v1.37.4+k3s1" \
+          ROOTFS_PATH="$tmp/rootfs.ext4" \
+          ROOTFS_URL="https://example.invalid/rootfs.ext4" \
+          KERNEL_VERSION="6.1.155" \
+          KERNEL_PATH="$tmp/vmlinux" \
+          KERNEL_URL="https://example.invalid/vmlinux" \
+            ./generate-manifest.sh > "$tmp/manifest.json"
+          jq -e '.schema == 1 and (.images | length == 1) and (.images[0].rootfs.size_bytes % 512 == 0) and (.images[0].rootfs.sha256 | length == 64)' "$tmp/manifest.json"

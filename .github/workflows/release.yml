@@ -22,6 +22,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: k3s-image-release
@@ -193,6 +194,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/kernel"
           gh release download "$KERNEL_TAG" --pattern "$KERNEL_ASSET" --dir "$RUNNER_TEMP/kernel"
 
+      - uses: sigstore/cosign-installer@v3
+
       - name: Generate manifest and catalog index
         env:
           GH_TOKEN: ${{ github.token }}
@@ -248,6 +251,12 @@ jobs:
             echo "$(sha256sum index.json | awk '{print $1}')  index.json"
           } > SHA256SUMS
 
+          cosign sign-blob --yes \
+            --bundle SHA256SUMS.sigstore.json \
+            --output-signature SHA256SUMS.sig \
+            --output-certificate SHA256SUMS.pem \
+            SHA256SUMS
+
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" \
               --title "K3s ${K3S_VERSION} AlmaLinux 10 image" \
@@ -255,7 +264,7 @@ jobs:
               --target "$GITHUB_SHA"
           fi
           gh release upload "$RELEASE_TAG" \
-            "$rootfs" manifest.json index.json SHA256SUMS \
+            "$rootfs" manifest.json index.json SHA256SUMS SHA256SUMS.sigstore.json SHA256SUMS.sig SHA256SUMS.pem \
             --clobber
 
           # Keep GitHub's "latest" release pointing at the newest K3s version,
