@@ -8,6 +8,8 @@ The image tooling is designed for the LatticeVE controller and host agent: Firec
 
 - `build-kernel.sh` — Downloads a Linux kernel source and Firecracker CI config, enables K3s/Cilium networking and BTF options, and builds `vmlinux-<version>-k8s`.
 - `build-almalinux10.sh` — Builds an AlmaLinux 10 ext4 rootfs with K3s, Helm, the Cilium chart, and LatticeVE bootstrap services.
+- `generate-manifest.sh` — Emits the catalog manifest for one image and its paired Firecracker kernel, including SHA-256 checksums.
+- `.github/workflows/release.yml` — Scheduled/manual release pipeline that publishes versioned rootfs, kernel, `manifest.json`, and `index.json` assets.
 - `k3s-bootstrap` — First-boot service that reads the K3s role, version, token, server URL, CNI, and node metadata from Firecracker MMDS and configures the K3s run command.
 - `cilium-bootstrap` — Installs the embedded Cilium Helm chart on the initial K3s server when `cni = "cilium"` in MMDS.
 - `latticeve-k3s-callback.go` — Posts the server kubeconfig to the controller callback URL; uses `controller_ca` from MMDS when present and falls back to the system CA bundle.
@@ -57,7 +59,7 @@ The script downloads and embeds:
 - Cilium chart (`CILIUM_VERSION`, default `1.20.6`)
 - `latticeve-k3s-callback` (compiled from source when Go is available)
 
-The output is `almalinux10-k3s-${K3S_VERSION}-amd64.ext4` in `WORK`. The image includes systemd units for `k3s-bootstrap`, `k3s`, `latticeve-k3s-callback`, and `cilium-bootstrap`.
+The output is `almalinux10-k3s-${K3S_VERSION//+/-}-amd64.ext4` in `WORK` (for example `almalinux10-k3s-v1.37.4-k3s1-amd64.ext4`). The image includes systemd units for `k3s-bootstrap`, `k3s`, `latticeve-k3s-callback`, and `cilium-bootstrap`.
 
 ## Runtime configuration
 
@@ -78,7 +80,45 @@ At boot, the image reads JSON values from Firecracker MMDS at `http://169.254.16
 - Images are tailored for LatticeVE Firecracker microVMs and are not a general-purpose AlmaLinux distribution.
 - Root login and serial/getty console services are disabled in the generated rootfs.
 - The callback URL must use HTTPS. If `controller_ca` is omitted from MMDS, the callback uses the system CA bundle.
-- Build artifacts are intentionally local and are not committed to this repository.
+- Build artifacts are not committed to this repository; publish them through the release workflow.
+
+## Releases and the LatticeVE image catalog
+
+The `release` workflow runs daily, checks the K3s stable release channel, and
+publishes a release for each new version. It can also be run manually:
+
+```bash
+gh workflow run release.yml -f k3s_version=v1.37.4+k3s1
+```
+
+The workflow:
+
+- Builds the rootfs in an AlmaLinux 10 container and publishes
+  `almalinux10-k3s-<version>-amd64.ext4` under a `k3s-<version>` release.
+- Builds and publishes the paired kernel once under the `kernel-v<kernel>`
+  prerelease; later image releases reuse that asset.
+- Uploads `manifest.json` (one image), `index.json` (all published versions),
+  and `SHA256SUMS`.
+- Marks the newest K3s release as GitHub's latest release, which keeps the
+  LatticeVE controller's default catalog URL current:
+  `https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json`.
+
+The LatticeVE controller reads `index.json`, upserts global official templates
+with the rootfs URL/SHA-256 and kernel metadata, and uses those templates
+automatically when a cluster requests a matching K3s version. No manual
+template upload is required.
+
+To generate a manifest locally for a manually built pair:
+
+```bash
+K3S_VERSION=v1.37.4+k3s1 \
+ROOTFS_PATH=/tmp/fc-build/almalinux10-k3s-v1.37.4-k3s1-amd64.ext4 \
+ROOTFS_URL=https://downloads.example.net/k3s/almalinux10-k3s-v1.37.4-k3s1-amd64.ext4 \
+KERNEL_VERSION=6.1.155 \
+KERNEL_PATH=/tmp/fc-kernel/vmlinux-6.1.155-k8s \
+KERNEL_URL=https://downloads.example.net/k3s/vmlinux-6.1.155-k8s \
+  ./generate-manifest.sh > manifest.json
+```
 
 ## License
 
