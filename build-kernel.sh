@@ -67,7 +67,10 @@ for req in MODULES BPF_JIT DEBUG_INFO_BTF BPF_SYSCALL CGROUP_BPF NET_CLS_ACT NET
     grep -q "^CONFIG_${req}=y$" .config || { echo "MISSING CONFIG_${req}=y" >&2; exit 1; }
 done
 
-make -j"$(nproc)" vmlinux
+# Newer glibc (C23 const-preserving strchr) triggers -Werror=discarded-qualifiers
+# inside Linux 6.1's host libbpf/resolve_btfids build.
+sed -i 's/-Werror/-Wno-error/g' tools/lib/bpf/Makefile tools/bpf/resolve_btfids/Makefile 2>/dev/null || true
+make -j"$(nproc)" HOSTCFLAGS="-Wno-error=discarded-qualifiers" vmlinux
 cp vmlinux "$WORK/vmlinux-${KVER}-k8s"
 strip --strip-debug "$WORK/vmlinux-${KVER}-k8s"
 readelf -SW "$WORK/vmlinux-${KVER}-k8s" | grep '\.BTF'
