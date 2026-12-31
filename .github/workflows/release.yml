@@ -6,8 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       k3s_version:
-        description: "K3s version (e.g. v1.37.4+k3s1); defaults to the stable channel"
+        description: "Single K3s version override (e.g. v1.37.4+k3s1); omit to auto-detect latest minor channels"
         required: false
+        type: string
+      k3s_minor_channels:
+        description: "Number of K3s minor channels to track when k3s_version is omitted (stable + previous minors)"
+        required: false
+        default: "3"
         type: string
       firecracker_version:
         description: "Firecracker release tag (e.g. v1.19.0); defaults to latest upstream release"
@@ -17,8 +22,16 @@ on:
         description: "Linux kernel version (e.g. 6.18.71); defaults to latest kernel.org patch for Firecracker's newest dual-arch guest config"
         required: false
         type: string
+      cilium_version:
+        description: "Cilium version (e.g. 1.20.6); defaults to latest upstream release"
+        required: false
+        type: string
+      helm_version:
+        description: "Helm version (e.g. v3.22.2); defaults to latest upstream release"
+        required: false
+        type: string
       force:
-        description: "Rebuild the rootfs even if the release already exists"
+        description: "Rebuild rootfs images even if the release already exists"
         required: false
         default: false
         type: boolean
@@ -39,47 +52,97 @@ concurrency:
 env:
   DEFAULT_KERNEL_VERSION: "6.18.71"
   DEFAULT_FIRECRACKER_VERSION: "v1.19.0"
-  HELM_VERSION: "v3.22.2"
-  CILIUM_VERSION: "1.20.6"
+  DEFAULT_HELM_VERSION: "v3.22.2"
+  DEFAULT_CILIUM_VERSION: "1.20.6"
 
 jobs:
   resolve:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      tag: ${{ steps.resolve.outputs.tag }}
       firecracker_version: ${{ steps.resolve.outputs.firecracker_version }}
       kernel_version: ${{ steps.resolve.outputs.kernel_version }}
-      build_image: ${{ steps.resolve.outputs.build_image }}
+      cilium_version: ${{ steps.resolve.outputs.cilium_version }}
+      helm_version: ${{ steps.resolve.outputs.helm_version }}
+      has_images: ${{ steps.resolve.outputs.has_images }}
+      versions_json: ${{ steps.resolve.outputs.versions_json }}
+      build_matrix: ${{ steps.resolve.outputs.build_matrix }}
       build_kernel_amd64: ${{ steps.resolve.outputs.build_kernel_amd64 }}
       build_kernel_arm64: ${{ steps.resolve.outputs.build_kernel_arm64 }}
       kernel_tag: ${{ steps.resolve.outputs.kernel_tag }}
       kernel_asset_amd64: ${{ steps.resolve.outputs.kernel_asset_amd64 }}
       kernel_asset_arm64: ${{ steps.resolve.outputs.kernel_asset_arm64 }}
-      rootfs_asset_amd64: ${{ steps.resolve.outputs.rootfs_asset_amd64 }}
-      rootfs_asset_arm64: ${{ steps.resolve.outputs.rootfs_asset_arm64 }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve K3s, Firecracker, and kernel versions
+      - name: Resolve K3s channels, Firecracker, kernel, Cilium, and Helm versions
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.k3s_version }}
+          INPUT_MINOR_CHANNELS: ${{ inputs.k3s_minor_channels }}
           INPUT_FIRECRACKER_VERSION: ${{ inputs.firecracker_version }}
           INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
+          INPUT_CILIUM_VERSION: ${{ inputs.cilium_version }}
+          INPUT_HELM_VERSION: ${{ inputs.helm_version }}
           INPUT_FORCE: ${{ inputs.force }}
           INPUT_BUILD_KERNEL: ${{ inputs.build_kernel }}
         run: |
           set -euo pipefail
-          version="${INPUT_VERSION:-}"
-          if [ -z "$version" ]; then
-            version=$(curl -fsSL --retry 3 -H 'Accept: application/json' https://update.k3s.io/v1-release/channels/stable | jq -r '.tag_name // .data.latest // empty')
-          fi
-          if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$'; then
-            echo "invalid K3s version: $version" >&2
+
+          minor_count="${INPUT_MINOR_CHANNELS:-3}"
+          if ! printf '%s' "$minor_count" | grep -Eq '^[1-9]$'; then
+            echo "invalid k3s_minor_channels (expected 1-9): $minor_count" >&2
             exit 1
           fi
+
+          declare -a candidate_versions=()
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            candidate_versions=("$INPUT_VERSION")
+          else
+            channels_json=$(curl -fsSL --retry 3 -H 'Accept: application/json' https://update.k3s.io/v1-release/channels)
+            stable_version=$(printf '%s' "$channels_json" | jq -r '.data[] | select(.id == "stable") | .latest // empty')
+            if [ -z "$stable_version" ]; then
+              stable_version=$(curl -fsSL --retry 3 -H 'Accept: application/json' https://update.k3s.io/v1-release/channels/stable | jq -r '.tag_name // .data.latest // empty')
+            fi
+            if ! printf '%s' "$stable_version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$'; then
+              echo "invalid K3s stable version: $stable_version" >&2
+              exit 1
+            fi
+            mapfile -t candidate_versions < <(
+              printf '%s' "$channels_json" | jq -r --arg stable "$stable_version" --argjson count "$minor_count" '
+                ($stable | capture("^v(?<maj>[0-9]+)\\.(?<min>[0-9]+)\\.") | {maj: (.maj | tonumber), min: (.min | tonumber)}) as $s
+                | (
+                    if $count > 1 then
+                      [
+                        .data[]
+                        | select(.id | test("^v[0-9]+\\.[0-9]+$"))
+                        | select(.latest != null and (.latest | test("^v[0-9]+\\.[0-9]+\\.[0-9]+\\+k3s[0-9]+$")))
+                        | (.id | capture("^v(?<maj>[0-9]+)\\.(?<min>[0-9]+)$") | {maj: (.maj | tonumber), min: (.min | tonumber)}) as $c
+                        | select($c.maj == $s.maj and $c.min < $s.min)
+                        | {maj: $c.maj, min: $c.min, version: .latest}
+                      ]
+                      | sort_by([.maj, .min]) | reverse | .[:($count - 1)]
+                      | map(.version)
+                    else
+                      []
+                    end
+                  )
+                | (. + [$stable])
+                | unique[]
+              '
+            )
+          fi
+
+          if [ "${#candidate_versions[@]}" -eq 0 ]; then
+            echo "no K3s candidate versions resolved" >&2
+            exit 1
+          fi
+          for ver in "${candidate_versions[@]}"; do
+            if ! printf '%s' "$ver" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$'; then
+              echo "invalid K3s version: $ver" >&2
+              exit 1
+            fi
+          done
 
           fc_version="${INPUT_FIRECRACKER_VERSION:-}"
           if [ -z "$fc_version" ]; then
@@ -123,12 +186,36 @@ jobs:
             exit 1
           fi
 
-          echo "Resolved versions: k3s=$version firecracker=$fc_version kernel=$kernel_version"
+          cilium_version="${INPUT_CILIUM_VERSION:-}"
+          if [ -z "$cilium_version" ]; then
+            cilium_tag=$(gh api repos/cilium/cilium/releases/latest --jq '.tag_name // empty' 2>/dev/null || true)
+            cilium_version="${cilium_tag#v}"
+            if [ -z "$cilium_version" ]; then
+              echo "warning: could not fetch latest Cilium release; falling back to $DEFAULT_CILIUM_VERSION" >&2
+              cilium_version="$DEFAULT_CILIUM_VERSION"
+            fi
+          fi
+          cilium_version="${cilium_version#v}"
+          if ! printf '%s' "$cilium_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "invalid Cilium version: $cilium_version" >&2
+            exit 1
+          fi
 
-          tag="${version//+/-}"
-          release_tag="k3s-${tag}"
-          rootfs_asset_amd64="almalinux10-k3s-${tag}-amd64.ext4"
-          rootfs_asset_arm64="almalinux10-k3s-${tag}-arm64.ext4"
+          helm_version="${INPUT_HELM_VERSION:-}"
+          if [ -z "$helm_version" ]; then
+            helm_version=$(gh api repos/helm/helm/releases/latest --jq '.tag_name // empty' 2>/dev/null || true)
+            if [ -z "$helm_version" ]; then
+              echo "warning: could not fetch latest Helm release; falling back to $DEFAULT_HELM_VERSION" >&2
+              helm_version="$DEFAULT_HELM_VERSION"
+            fi
+          fi
+          if ! printf '%s' "$helm_version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "invalid Helm version: $helm_version" >&2
+            exit 1
+          fi
+
+          echo "Resolved versions: k3s=(${candidate_versions[*]}) firecracker=$fc_version kernel=$kernel_version cilium=$cilium_version helm=$helm_version"
+
           kernel_tag="kernel-v${kernel_version}"
           kernel_asset_amd64="vmlinux-${kernel_version}-k8s-amd64"
           kernel_asset_arm64="Image-${kernel_version}-k8s-arm64"
@@ -148,28 +235,65 @@ jobs:
             fi
           fi
 
-          build_image=true
-          if [ "${INPUT_FORCE:-false}" != "true" ] && [ "$build_kernel_amd64" != "true" ] && [ "$build_kernel_arm64" != "true" ] && gh release view "$release_tag" >/dev/null 2>&1; then
-            existing_assets=$(gh release view "$release_tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
-            if printf '%s\n' "$existing_assets" | grep -qx "$rootfs_asset_amd64" && printf '%s\n' "$existing_assets" | grep -qx "$rootfs_asset_arm64"; then
-              echo "release $release_tag already has amd64 and arm64 rootfs assets and kernel $kernel_tag is current; skipping image build"
-              build_image=false
+          versions_json="[]"
+          build_matrix="[]"
+          for ver in "${candidate_versions[@]}"; do
+            tag="${ver//+/-}"
+            release_tag="k3s-${tag}"
+            rootfs_asset_amd64="almalinux10-k3s-${tag}-amd64.ext4"
+            rootfs_asset_arm64="almalinux10-k3s-${tag}-arm64.ext4"
+
+            need_build=true
+            if [ "${INPUT_FORCE:-false}" != "true" ] && [ "$build_kernel_amd64" != "true" ] && [ "$build_kernel_arm64" != "true" ] && gh release view "$release_tag" >/dev/null 2>&1; then
+              existing_assets=$(gh release view "$release_tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
+              if printf '%s\n' "$existing_assets" | grep -qx "$rootfs_asset_amd64" && printf '%s\n' "$existing_assets" | grep -qx "$rootfs_asset_arm64"; then
+                echo "release $release_tag already has amd64 and arm64 rootfs assets and kernel $kernel_tag is current; skipping"
+                need_build=false
+              fi
             fi
+
+            if [ "$need_build" = "true" ]; then
+              versions_json=$(printf '%s' "$versions_json" | jq -c \
+                --arg version "$ver" \
+                --arg tag "$tag" \
+                --arg release_tag "$release_tag" \
+                --arg rootfs_asset_amd64 "$rootfs_asset_amd64" \
+                --arg rootfs_asset_arm64 "$rootfs_asset_arm64" \
+                '. + [{
+                  version: $version,
+                  tag: $tag,
+                  release_tag: $release_tag,
+                  rootfs_asset_amd64: $rootfs_asset_amd64,
+                  rootfs_asset_arm64: $rootfs_asset_arm64
+                }]')
+              build_matrix=$(printf '%s' "$build_matrix" | jq -c \
+                --arg version "$ver" \
+                --arg tag "$tag" \
+                '. + [
+                  {version: $version, tag: $tag, arch: "amd64", runner: "ubuntu-latest"},
+                  {version: $version, tag: $tag, arch: "arm64", runner: "ubuntu-24.04-arm"}
+                ]')
+            fi
+          done
+
+          has_images=false
+          if [ "$(printf '%s' "$versions_json" | jq 'length')" -gt 0 ]; then
+            has_images=true
           fi
 
           {
-            echo "version=$version"
-            echo "tag=$tag"
             echo "firecracker_version=$fc_version"
             echo "kernel_version=$kernel_version"
-            echo "build_image=$build_image"
+            echo "cilium_version=$cilium_version"
+            echo "helm_version=$helm_version"
+            echo "has_images=$has_images"
+            echo "versions_json=$versions_json"
+            echo "build_matrix=$build_matrix"
             echo "build_kernel_amd64=$build_kernel_amd64"
             echo "build_kernel_arm64=$build_kernel_arm64"
             echo "kernel_tag=$kernel_tag"
             echo "kernel_asset_amd64=$kernel_asset_amd64"
             echo "kernel_asset_arm64=$kernel_asset_arm64"
-            echo "rootfs_asset_amd64=$rootfs_asset_amd64"
-            echo "rootfs_asset_arm64=$rootfs_asset_arm64"
           } >> "$GITHUB_OUTPUT"
 
   build-kernel:
@@ -277,23 +401,21 @@ jobs:
 
   build-image:
     needs: [resolve, publish-kernel]
-    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.build_image == 'true' && (needs.publish-kernel.result == 'success' || needs.publish-kernel.result == 'skipped') }}
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.has_images == 'true' && (needs.publish-kernel.result == 'success' || needs.publish-kernel.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        include: ${{ fromJson(needs.resolve.outputs.build_matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build AlmaLinux 10 K3s rootfs (${{ matrix.arch }})
+      - name: Build AlmaLinux 10 K3s rootfs (${{ matrix.version }} / ${{ matrix.arch }})
         env:
-          K3S_VERSION: ${{ needs.resolve.outputs.version }}
+          K3S_VERSION: ${{ matrix.version }}
+          CILIUM_VERSION: ${{ needs.resolve.outputs.cilium_version }}
+          HELM_VERSION: ${{ needs.resolve.outputs.helm_version }}
           WORK: ${{ runner.temp }}/rootfs-build
         run: |
           set -euo pipefail
@@ -313,26 +435,22 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rootfs-${{ matrix.arch }}
+          name: rootfs-${{ matrix.tag }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/rootfs-build/*.ext4
           if-no-files-found: error
           retention-days: 1
 
   publish:
     needs: [resolve, publish-kernel, build-image]
-    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.build_image == 'true' && (needs.publish-kernel.result == 'success' || needs.publish-kernel.result == 'skipped') && needs.build-image.result == 'success' }}
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.has_images == 'true' && (needs.publish-kernel.result == 'success' || needs.publish-kernel.result == 'skipped') && needs.build-image.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: rootfs-amd64
-          path: ${{ runner.temp }}/rootfs
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: rootfs-arm64
+          pattern: rootfs-*
+          merge-multiple: true
           path: ${{ runner.temp }}/rootfs
 
       - name: Download kernel assets
@@ -349,107 +467,175 @@ jobs:
 
       - uses: sigstore/cosign-installer@v3
 
-      - name: Generate multi-arch manifest and catalog index
+      - name: Generate multi-arch manifests, catalog index, and publish releases
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          RELEASE_TAG: k3s-${{ needs.resolve.outputs.tag }}
-          K3S_VERSION: ${{ needs.resolve.outputs.version }}
+          VERSIONS_JSON: ${{ needs.resolve.outputs.versions_json }}
           KERNEL_VERSION: ${{ needs.resolve.outputs.kernel_version }}
-          ROOTFS_ASSET_AMD64: ${{ needs.resolve.outputs.rootfs_asset_amd64 }}
-          ROOTFS_ASSET_ARM64: ${{ needs.resolve.outputs.rootfs_asset_arm64 }}
           KERNEL_TAG: ${{ needs.resolve.outputs.kernel_tag }}
           KERNEL_ASSET_AMD64: ${{ needs.resolve.outputs.kernel_asset_amd64 }}
           KERNEL_ASSET_ARM64: ${{ needs.resolve.outputs.kernel_asset_arm64 }}
-          TAG_VERSION: ${{ needs.resolve.outputs.tag }}
+          CILIUM_VERSION: ${{ needs.resolve.outputs.cilium_version }}
+          HELM_VERSION: ${{ needs.resolve.outputs.helm_version }}
         run: |
           set -euo pipefail
-          rootfs_amd64="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET_AMD64"
-          rootfs_arm64="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET_ARM64"
           kernel_amd64="$RUNNER_TEMP/kernel/$KERNEL_ASSET_AMD64"
           kernel_arm64="$RUNNER_TEMP/kernel/$KERNEL_ASSET_ARM64"
-          test -s "$rootfs_amd64"
-          test -s "$rootfs_arm64"
           test -s "$kernel_amd64"
           test -s "$kernel_arm64"
 
-          ARCH="amd64" \
-          K3S_VERSION="$K3S_VERSION" \
-          ROOTFS_PATH="$rootfs_amd64" \
-          ROOTFS_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ROOTFS_ASSET_AMD64}" \
-          KERNEL_VERSION="$KERNEL_VERSION" \
-          KERNEL_PATH="$kernel_amd64" \
-          KERNEL_URL="https://github.com/${REPO}/releases/download/${KERNEL_TAG}/${KERNEL_ASSET_AMD64}" \
-          CILIUM_VERSION="$CILIUM_VERSION" \
-          HELM_VERSION="$HELM_VERSION" \
-          TEMPLATE_NAME="almalinux10-k3s-${TAG_VERSION}-amd64" \
-          TEMPLATE_OS_TYPE="linux" \
-            ./generate-manifest.sh > manifest-amd64.json
-
-          ARCH="arm64" \
-          K3S_VERSION="$K3S_VERSION" \
-          ROOTFS_PATH="$rootfs_arm64" \
-          ROOTFS_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ROOTFS_ASSET_ARM64}" \
-          KERNEL_VERSION="$KERNEL_VERSION" \
-          KERNEL_PATH="$kernel_arm64" \
-          KERNEL_URL="https://github.com/${REPO}/releases/download/${KERNEL_TAG}/${KERNEL_ASSET_ARM64}" \
-          CILIUM_VERSION="$CILIUM_VERSION" \
-          HELM_VERSION="$HELM_VERSION" \
-          TEMPLATE_NAME="almalinux10-k3s-${TAG_VERSION}-arm64" \
-          TEMPLATE_OS_TYPE="linux" \
-            ./generate-manifest.sh > manifest-arm64.json
-
-          jq -s '{schema: 1, images: (map(.images // []) | add // [])}' \
-            manifest-amd64.json manifest-arm64.json > manifest.json
-
           tmpdir=$(mktemp -d)
           trap 'rm -rf "$tmpdir"' EXIT
-          cp manifest.json "$tmpdir/current.json"
-          files=("$tmpdir/current.json")
+          mkdir -p "$tmpdir/manifests" "$tmpdir/existing"
+
+          # 1. Generate per-release manifests for every K3s version built in this run.
+          manifest_files=()
+          rebuilt_tags=()
+          count=$(printf '%s' "$VERSIONS_JSON" | jq 'length')
+          for idx in $(seq 0 $((count - 1))); do
+            K3S_VERSION=$(printf '%s' "$VERSIONS_JSON" | jq -r ".[$idx].version")
+            TAG_VERSION=$(printf '%s' "$VERSIONS_JSON" | jq -r ".[$idx].tag")
+            RELEASE_TAG=$(printf '%s' "$VERSIONS_JSON" | jq -r ".[$idx].release_tag")
+            ROOTFS_ASSET_AMD64=$(printf '%s' "$VERSIONS_JSON" | jq -r ".[$idx].rootfs_asset_amd64")
+            ROOTFS_ASSET_ARM64=$(printf '%s' "$VERSIONS_JSON" | jq -r ".[$idx].rootfs_asset_arm64")
+
+            rootfs_amd64="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET_AMD64"
+            rootfs_arm64="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET_ARM64"
+            test -s "$rootfs_amd64"
+            test -s "$rootfs_arm64"
+
+            rel_dir="$tmpdir/manifests/$RELEASE_TAG"
+            mkdir -p "$rel_dir"
+
+            ARCH="amd64" \
+            K3S_VERSION="$K3S_VERSION" \
+            ROOTFS_PATH="$rootfs_amd64" \
+            ROOTFS_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ROOTFS_ASSET_AMD64}" \
+            KERNEL_VERSION="$KERNEL_VERSION" \
+            KERNEL_PATH="$kernel_amd64" \
+            KERNEL_URL="https://github.com/${REPO}/releases/download/${KERNEL_TAG}/${KERNEL_ASSET_AMD64}" \
+            CILIUM_VERSION="$CILIUM_VERSION" \
+            HELM_VERSION="$HELM_VERSION" \
+            TEMPLATE_NAME="almalinux10-k3s-${TAG_VERSION}-amd64" \
+            TEMPLATE_OS_TYPE="linux" \
+              ./generate-manifest.sh > "$rel_dir/manifest-amd64.json"
+
+            ARCH="arm64" \
+            K3S_VERSION="$K3S_VERSION" \
+            ROOTFS_PATH="$rootfs_arm64" \
+            ROOTFS_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ROOTFS_ASSET_ARM64}" \
+            KERNEL_VERSION="$KERNEL_VERSION" \
+            KERNEL_PATH="$kernel_arm64" \
+            KERNEL_URL="https://github.com/${REPO}/releases/download/${KERNEL_TAG}/${KERNEL_ASSET_ARM64}" \
+            CILIUM_VERSION="$CILIUM_VERSION" \
+            HELM_VERSION="$HELM_VERSION" \
+            TEMPLATE_NAME="almalinux10-k3s-${TAG_VERSION}-arm64" \
+            TEMPLATE_OS_TYPE="linux" \
+              ./generate-manifest.sh > "$rel_dir/manifest-arm64.json"
+
+            jq -s '{schema: 1, images: (map(.images // []) | add // [])}' \
+              "$rel_dir/manifest-amd64.json" "$rel_dir/manifest-arm64.json" > "$rel_dir/manifest.json"
+
+            manifest_files+=("$rel_dir/manifest.json")
+            rebuilt_tags+=("$RELEASE_TAG")
+          done
+
+          # 2. Merge manifests from all existing non-prerelease releases with the newly built manifests.
           i=0
           for tag in $(gh release list --limit 100 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease == false) | .tagName'); do
-            [ "$tag" = "$RELEASE_TAG" ] && continue
+            skip=false
+            for rebuilt in "${rebuilt_tags[@]}"; do
+              if [ "$tag" = "$rebuilt" ]; then
+                skip=true
+                break
+              fi
+            done
+            [ "$skip" = "true" ] && continue
             if ! gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx manifest.json; then
               continue
             fi
-            mkdir -p "$tmpdir/$i"
-            gh release download "$tag" --pattern manifest.json --dir "$tmpdir/$i"
-            files+=("$tmpdir/$i/manifest.json")
+            mkdir -p "$tmpdir/existing/$i"
+            gh release download "$tag" --pattern manifest.json --dir "$tmpdir/existing/$i"
+            manifest_files+=("$tmpdir/existing/$i/manifest.json")
             i=$((i + 1))
           done
+
           jq -s '{schema: 1, images: (map(.images // []) | add // [] | unique_by(.k3s_version + "/" + .format + "/" + .arch))}' \
-            "${files[@]}" > index.json
+            "${manifest_files[@]}" > "$tmpdir/index.json"
 
-          {
-            echo "$(sha256sum "$rootfs_amd64" | awk '{print $1}')  ${ROOTFS_ASSET_AMD64}"
-            echo "$(sha256sum "$rootfs_arm64" | awk '{print $1}')  ${ROOTFS_ASSET_ARM64}"
-            echo "$(sha256sum manifest.json | awk '{print $1}')  manifest.json"
-            echo "$(sha256sum index.json | awk '{print $1}')  index.json"
-          } > SHA256SUMS
+          # 3. Sign and publish each rebuilt release sequentially.
+          for idx in $(seq 0 $((count - 1))); do
+            K3S_VERSION=$(printf '%s' "$VERSIONS_JSON" | jq -r ".[$idx].version")
+            RELEASE_TAG=$(printf '%s' "$VERSIONS_JSON" | jq -r ".[$idx].release_tag")
+            ROOTFS_ASSET_AMD64=$(printf '%s' "$VERSIONS_JSON" | jq -r ".[$idx].rootfs_asset_amd64")
+            ROOTFS_ASSET_ARM64=$(printf '%s' "$VERSIONS_JSON" | jq -r ".[$idx].rootfs_asset_arm64")
 
-          cosign sign-blob --yes \
-            --bundle SHA256SUMS.sigstore.json \
-            --output-signature SHA256SUMS.sig \
-            --output-certificate SHA256SUMS.pem \
-            SHA256SUMS
+            rootfs_amd64="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET_AMD64"
+            rootfs_arm64="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET_ARM64"
+            rel_dir="$tmpdir/manifests/$RELEASE_TAG"
+            cp "$tmpdir/index.json" "$rel_dir/index.json"
 
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" \
-              --title "K3s ${K3S_VERSION} AlmaLinux 10 images (amd64 + arm64)" \
-              --notes "LatticeVE K3s ${K3S_VERSION} AlmaLinux 10 Firecracker rootfs images (amd64 + arm64) and image catalog manifest." \
-              --target "$GITHUB_SHA"
-          fi
-          gh release upload "$RELEASE_TAG" \
-            "$rootfs_amd64" "$rootfs_arm64" manifest.json index.json SHA256SUMS SHA256SUMS.sigstore.json SHA256SUMS.sig SHA256SUMS.pem \
-            --clobber
+            {
+              echo "$(sha256sum "$rootfs_amd64" | awk '{print $1}')  ${ROOTFS_ASSET_AMD64}"
+              echo "$(sha256sum "$rootfs_arm64" | awk '{print $1}')  ${ROOTFS_ASSET_ARM64}"
+              echo "$(sha256sum "$rel_dir/manifest.json" | awk '{print $1}')  manifest.json"
+              echo "$(sha256sum "$rel_dir/index.json" | awk '{print $1}')  index.json"
+            } > "$rel_dir/SHA256SUMS"
 
-          # Keep GitHub's "latest" release pointing at the newest K3s version,
-          # including when an older version is rebuilt manually.
+            cosign sign-blob --yes \
+              --bundle "$rel_dir/SHA256SUMS.sigstore.json" \
+              --output-signature "$rel_dir/SHA256SUMS.sig" \
+              --output-certificate "$rel_dir/SHA256SUMS.pem" \
+              "$rel_dir/SHA256SUMS"
+
+            if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              gh release create "$RELEASE_TAG" \
+                --title "K3s ${K3S_VERSION} AlmaLinux 10 images (amd64 + arm64)" \
+                --notes "LatticeVE K3s ${K3S_VERSION} AlmaLinux 10 Firecracker rootfs images (amd64 + arm64), Cilium ${CILIUM_VERSION}, Helm ${HELM_VERSION}, and paired Linux ${KERNEL_VERSION} kernel manifest." \
+                --target "$GITHUB_SHA"
+            fi
+            gh release upload "$RELEASE_TAG" \
+              "$rootfs_amd64" "$rootfs_arm64" \
+              "$rel_dir/manifest.json" "$rel_dir/index.json" \
+              "$rel_dir/SHA256SUMS" "$rel_dir/SHA256SUMS.sigstore.json" \
+              "$rel_dir/SHA256SUMS.sig" "$rel_dir/SHA256SUMS.pem" \
+              --clobber
+          done
+
+          # 4. Keep GitHub's "latest" release pointing at the newest K3s version
+          # with the fresh index.json, even when older minor channels were published.
           versions=$(gh release list --limit 100 --exclude-pre-releases --json tagName --jq '.[] | select(.tagName | startswith("k3s-")) | .tagName' | sed 's/^k3s-//')
           newest=$(printf '%s\n' "$versions" | sort -V | tail -n1)
-          if [ "$newest" = "$TAG_VERSION" ]; then
-            gh release edit "$RELEASE_TAG" --latest
-          elif [ -n "$newest" ]; then
-            gh release upload "k3s-${newest}" index.json --clobber
-            gh release edit "k3s-${newest}" --latest
+          if [ -n "$newest" ]; then
+            newest_tag="k3s-${newest}"
+            was_rebuilt=false
+            for rebuilt in "${rebuilt_tags[@]}"; do
+              if [ "$newest_tag" = "$rebuilt" ]; then
+                was_rebuilt=true
+                break
+              fi
+            done
+            if [ "$was_rebuilt" != "true" ]; then
+              latest_dir="$tmpdir/latest-reindex"
+              mkdir -p "$latest_dir"
+              gh release download "$newest_tag" --pattern SHA256SUMS --dir "$latest_dir"
+              cp "$tmpdir/index.json" "$latest_dir/index.json"
+              grep -v '  index\.json$' "$latest_dir/SHA256SUMS" > "$latest_dir/SHA256SUMS.new"
+              echo "$(sha256sum "$latest_dir/index.json" | awk '{print $1}')  index.json" >> "$latest_dir/SHA256SUMS.new"
+              mv "$latest_dir/SHA256SUMS.new" "$latest_dir/SHA256SUMS"
+              cosign sign-blob --yes \
+                --bundle "$latest_dir/SHA256SUMS.sigstore.json" \
+                --output-signature "$latest_dir/SHA256SUMS.sig" \
+                --output-certificate "$latest_dir/SHA256SUMS.pem" \
+                "$latest_dir/SHA256SUMS"
+              gh release upload "$newest_tag" \
+                "$latest_dir/index.json" \
+                "$latest_dir/SHA256SUMS" \
+                "$latest_dir/SHA256SUMS.sigstore.json" \
+                "$latest_dir/SHA256SUMS.sig" \
+                "$latest_dir/SHA256SUMS.pem" \
+                --clobber
+            fi
+            gh release edit "$newest_tag" --latest
           fi
