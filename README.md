@@ -6,10 +6,11 @@ The image tooling is designed for the LatticeVE controller and host agent: Firec
 
 ## Contents
 
-- `build-kernel.sh` — Downloads a Linux kernel source and Firecracker v1.19.0 guest config, enables K3s/Cilium networking and BTF options, and builds `vmlinux-<version>-k8s-amd64` (`x86_64`) or `Image-<version>-k8s-arm64` (`aarch64`).
-- `build-almalinux10.sh` — Builds an AlmaLinux 10 ext4 rootfs with K3s, Helm, the Cilium chart, and LatticeVE bootstrap services.
+- `build-kernel.sh` — Downloads a Linux kernel source and Firecracker guest config, enables K3s/Cilium networking and BTF options, and builds `vmlinux-<version>-k8s-amd64` (`x86_64`) or `Image-<version>-k8s-arm64` (`aarch64`).
+- `build-almalinux10.sh` — Builds an AlmaLinux 10 ext4 rootfs with K3s, Helm, the Cilium chart, LatticeVE bootstrap services, and optional user customization hooks (`EXTRA_PACKAGES`, `OVERLAY_DIR`, `CUSTOM_HOOK`).
+- `CUSTOM-IMAGES.md` — Standardized guide for building and uploading custom user K3s images (both Firecracker `firecracker_ext4` and KVM `raw`).
 - `generate-manifest.sh` — Emits the catalog manifest for one image and its paired Firecracker kernel, including SHA-256 checksums.
-- `.github/workflows/release.yml` — Scheduled/manual release pipeline that publishes versioned rootfs, kernel, `manifest.json`, and `index.json` assets.
+- `.github/workflows/release.yml` — Scheduled/manual release pipeline that auto-detects new K3s, Firecracker, and Linux kernel releases and publishes versioned rootfs, kernel, `manifest.json`, and `index.json` assets.
 - `k3s-bootstrap` — First-boot service that reads the K3s role, version, token, server URL, CNI, and node metadata from Firecracker MMDS and configures the K3s run command.
 - `cilium-bootstrap` — Installs the embedded Cilium Helm chart on the initial K3s server when `cni = "cilium"` in MMDS.
 - `latticeve-k3s-callback.go` — Posts the server kubeconfig to the controller callback URL; uses `controller_ca` from MMDS when present and falls back to the system CA bundle.
@@ -61,6 +62,10 @@ The script downloads and embeds:
 
 The output is `almalinux10-k3s-${K3S_VERSION//+/-}-${ARCH}.ext4` in `WORK` (for example `almalinux10-k3s-v1.37.4-k3s1-amd64.ext4` or `almalinux10-k3s-v1.37.4-k3s1-arm64.ext4`). The image includes systemd units for `k3s-bootstrap`, `k3s`, `latticeve-k3s-callback`, and `cilium-bootstrap`.
 
+### Custom user K3s images
+
+To bake extra packages, corporate CA certificates, private `registries.yaml` mirrors, or air-gapped image bundles into a custom K3s template, pass `EXTRA_PACKAGES`, `OVERLAY_DIR`, and/or `CUSTOM_HOOK` to `build-almalinux10.sh`. See [CUSTOM-IMAGES.md](CUSTOM-IMAGES.md) for the complete Firecracker and KVM custom image guide and LatticeVE registration steps.
+
 ## Runtime configuration
 
 At boot, the image reads JSON values from Firecracker MMDS at `http://169.254.169.254`:
@@ -84,11 +89,19 @@ At boot, the image reads JSON values from Firecracker MMDS at `http://169.254.16
 
 ## Releases and the LatticeVE image catalog
 
-The `release` workflow runs daily, checks the K3s stable release channel, and
-publishes a release for each new version. It can also be run manually:
+The `release` workflow runs daily (`cron: "23 4 * * *"`) and automatically checks upstream releases for:
+
+- **K3s** — latest `stable` channel version from `https://update.k3s.io/v1-release/channels/stable`.
+- **Firecracker** — latest release tag from `firecracker-microvm/firecracker` (`resources/guest_configs/`).
+- **Linux kernel** — latest `longterm`/`stable` patch on `kernel.org` matching the highest dual-arch (`x86_64` + `aarch64`) guest kernel config shipped by that Firecracker release.
+
+It can also be triggered manually with explicit overrides:
 
 ```bash
-gh workflow run release.yml -f k3s_version=v1.37.4+k3s1
+gh workflow run release.yml \
+  -f k3s_version=v1.37.4+k3s1 \
+  -f firecracker_version=v1.19.0 \
+  -f kernel_version=6.18.71
 ```
 
 The workflow:
