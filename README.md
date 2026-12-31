@@ -91,9 +91,10 @@ At boot, the image reads JSON values from Firecracker MMDS at `http://169.254.16
 
 The `release` workflow runs daily (`cron: "23 4 * * *"`) and automatically checks upstream releases for:
 
-- **K3s** — latest `stable` channel version from `https://update.k3s.io/v1-release/channels/stable`.
+- **K3s (multi-channel)** — the `stable` channel plus the previous 2 supported minor channels from `https://update.k3s.io/v1-release/channels` (configurable via `k3s_minor_channels`, default `3`), so clusters on older supported minors always have a step-by-step upgrade path.
 - **Firecracker** — latest release tag from `firecracker-microvm/firecracker` (`resources/guest_configs/`).
 - **Linux kernel** — latest `longterm`/`stable` patch on `kernel.org` matching the highest dual-arch (`x86_64` + `aarch64`) guest kernel config shipped by that Firecracker release.
+- **Cilium & Helm** — latest upstream releases from `cilium/cilium` and `helm/helm` (with safe fallback defaults and manual override inputs).
 
 It can also be triggered manually with explicit overrides:
 
@@ -101,7 +102,9 @@ It can also be triggered manually with explicit overrides:
 gh workflow run release.yml \
   -f k3s_version=v1.37.4+k3s1 \
   -f firecracker_version=v1.19.0 \
-  -f kernel_version=6.18.71
+  -f kernel_version=6.18.71 \
+  -f cilium_version=1.20.6 \
+  -f helm_version=v3.22.2
 ```
 
 The workflow:
