@@ -20,6 +20,7 @@ esac
 WORK="${WORK:-/tmp/fc-kernel}"
 KVER="${KVER:-6.18.71}"
 FIRECRACKER_VERSION="${FIRECRACKER_VERSION:-v1.19.0}"
+KMAJOR="${KVER%%.*}"
 KSERIES="${KVER%.*}"
 mkdir -p "$WORK"
 cd "$WORK"
@@ -35,7 +36,7 @@ download() {
 }
 
 if [ ! -f "linux-${KVER}.tar.xz" ]; then
-    download "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KVER}.tar.xz" "linux-${KVER}.tar.xz"
+    download "https://cdn.kernel.org/pub/linux/kernel/v${KMAJOR}.x/linux-${KVER}.tar.xz" "linux-${KVER}.tar.xz"
 fi
 CONFIG_FILE="microvm-kernel-ci-${UNAME_M}-${KSERIES}.config"
 if [ ! -f "$CONFIG_FILE" ]; then

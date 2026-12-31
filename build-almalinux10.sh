@@ -20,6 +20,9 @@ esac
 K3S_VERSION="${K3S_VERSION:-v1.37.4+k3s1}"
 HELM_VERSION="${HELM_VERSION:-v3.22.2}"
 CILIUM_VERSION="${CILIUM_VERSION:-1.20.6}"
+EXTRA_PACKAGES="${EXTRA_PACKAGES:-}"
+OVERLAY_DIR="${OVERLAY_DIR:-}"
+CUSTOM_HOOK="${CUSTOM_HOOK:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="${WORK:-$SCRIPT_DIR}"
 mkdir -p "$WORK"
@@ -64,27 +67,34 @@ fi
 rm -rf "$R"
 mkdir -p "$R"
 
-dnf --installroot="$R" --releasever=10 --setopt=install_weak_deps=False -y install \
-    almalinux-release \
-    systemd \
-    iproute \
-    curl-minimal \
-    e2fsprogs \
-    nfs-utils \
-    iptables-nft \
-    nftables \
-    ca-certificates \
-    util-linux \
-    findutils \
-    procps-ng \
-    grep \
-    gawk \
-    sed \
-    tar \
-    gzip \
-    shadow-utils \
-    coreutils \
+BASE_PACKAGES=(
+    almalinux-release
+    systemd
+    iproute
+    curl-minimal
+    e2fsprogs
+    nfs-utils
+    iptables-nft
+    nftables
+    ca-certificates
+    util-linux
+    findutils
+    procps-ng
+    grep
+    gawk
+    sed
+    tar
+    gzip
+    shadow-utils
+    coreutils
     hostname
+)
+if [ -n "$EXTRA_PACKAGES" ]; then
+    read -r -a extra_pkg_array <<< "$EXTRA_PACKAGES"
+    BASE_PACKAGES+=("${extra_pkg_array[@]}")
+fi
+
+dnf --installroot="$R" --releasever=10 --setopt=install_weak_deps=False -y install "${BASE_PACKAGES[@]}"
 
 mkdir -p "$R/usr/local/bin" "$R/usr/local/libexec/latticeve" "$R/usr/local/share/latticeve" "$R/etc/systemd/system/multi-user.target.wants" "$R/sys/fs/bpf"
 install -m0755 "$K3S_BIN" "$R/usr/local/bin/k3s"
@@ -195,6 +205,26 @@ fs.inotify.max_user_instances = 512
 net.ipv4.ip_forward = 1
 net.bridge.bridge-nf-call-iptables = 1
 EOF
+
+if [ -n "$OVERLAY_DIR" ]; then
+    if [ ! -d "$OVERLAY_DIR" ]; then
+        echo "OVERLAY_DIR does not exist or is not a directory: $OVERLAY_DIR" >&2
+        exit 1
+    fi
+    cp -a "$OVERLAY_DIR/." "$R/"
+    if [ -d "$OVERLAY_DIR/etc/pki/ca-trust/source/anchors" ]; then
+        chroot "$R" update-ca-trust extract >/dev/null 2>&1 || true
+    fi
+fi
+
+if [ -n "$CUSTOM_HOOK" ]; then
+    if [ ! -f "$CUSTOM_HOOK" ]; then
+        echo "CUSTOM_HOOK does not exist: $CUSTOM_HOOK" >&2
+        exit 1
+    fi
+    ARCH="$ARCH" K3S_VERSION="$K3S_VERSION" HELM_VERSION="$HELM_VERSION" CILIUM_VERSION="$CILIUM_VERSION" \
+        bash "$CUSTOM_HOOK" "$R"
+fi
 
 chroot "$R" passwd -l root >/dev/null 2>&1 || true
 : > "$R/etc/machine-id"
