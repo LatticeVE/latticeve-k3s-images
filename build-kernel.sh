@@ -1,13 +1,26 @@
 #!/bin/bash
 set -euo pipefail
 
-if [ "$(uname -m)" != "x86_64" ]; then
-    echo "build-kernel.sh builds an x86_64 kernel and must run on an x86_64 host (got $(uname -m))" >&2
-    exit 1
-fi
+UNAME_M="$(uname -m)"
+case "$UNAME_M" in
+    x86_64)
+        ARCH="amd64"
+        MAKE_TARGET="vmlinux"
+        ;;
+    aarch64)
+        ARCH="arm64"
+        MAKE_TARGET="Image"
+        ;;
+    *)
+        echo "build-kernel.sh supports x86_64 and aarch64 hosts (got $UNAME_M)" >&2
+        exit 1
+        ;;
+esac
 
 WORK="${WORK:-/tmp/fc-kernel}"
-KVER="${KVER:-6.1.155}"
+KVER="${KVER:-6.18.71}"
+FIRECRACKER_VERSION="${FIRECRACKER_VERSION:-v1.19.0}"
+KSERIES="${KVER%.*}"
 mkdir -p "$WORK"
 cd "$WORK"
 
@@ -24,8 +37,9 @@ download() {
 if [ ! -f "linux-${KVER}.tar.xz" ]; then
     download "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KVER}.tar.xz" "linux-${KVER}.tar.xz"
 fi
-if [ ! -f "vmlinux-${KVER}.config" ]; then
-    download "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-${KVER}.config" "vmlinux-${KVER}.config"
+CONFIG_FILE="microvm-kernel-ci-${UNAME_M}-${KSERIES}.config"
+if [ ! -f "$CONFIG_FILE" ]; then
+    download "https://raw.githubusercontent.com/firecracker-microvm/firecracker/${FIRECRACKER_VERSION}/resources/guest_configs/${CONFIG_FILE}" "$CONFIG_FILE"
 fi
 
 if [ ! -d "linux-${KVER}" ]; then
@@ -33,7 +47,7 @@ if [ ! -d "linux-${KVER}" ]; then
 fi
 
 cd "linux-${KVER}"
-cp "$WORK/vmlinux-${KVER}.config" .config
+cp "$WORK/$CONFIG_FILE" .config
 
 ./scripts/config --disable DEBUG_INFO_NONE
 
@@ -67,11 +81,21 @@ for req in MODULES BPF_JIT DEBUG_INFO_BTF BPF_SYSCALL CGROUP_BPF NET_CLS_ACT NET
     grep -q "^CONFIG_${req}=y$" .config || { echo "MISSING CONFIG_${req}=y" >&2; exit 1; }
 done
 
-# Newer glibc (C23 const-preserving strchr) triggers -Werror=discarded-qualifiers
-# inside Linux 6.1's host libbpf/resolve_btfids build.
+# Newer glibc (C23 const-preserving strchr) can trigger -Werror=discarded-qualifiers
+# inside older kernel host tools builds.
 sed -i 's/-Werror/-Wno-error/g' tools/lib/bpf/Makefile tools/bpf/resolve_btfids/Makefile 2>/dev/null || true
-make -j"$(nproc)" HOSTCFLAGS="-Wno-error=discarded-qualifiers" vmlinux
-cp vmlinux "$WORK/vmlinux-${KVER}-k8s"
-strip --strip-debug "$WORK/vmlinux-${KVER}-k8s"
-readelf -SW "$WORK/vmlinux-${KVER}-k8s" | grep '\.BTF'
-ls -lh "$WORK/vmlinux-${KVER}-k8s"
+make -j"$(nproc)" HOSTCFLAGS="-Wno-error=discarded-qualifiers" "$MAKE_TARGET"
+
+readelf -SW vmlinux | grep '\.BTF'
+
+if [ "$ARCH" = "amd64" ]; then
+    OUT_FILE="$WORK/vmlinux-${KVER}-k8s-amd64"
+    cp vmlinux "$OUT_FILE"
+    strip --strip-debug "$OUT_FILE"
+    readelf -SW "$OUT_FILE" | grep '\.BTF'
+else
+    OUT_FILE="$WORK/Image-${KVER}-k8s-arm64"
+    cp arch/arm64/boot/Image "$OUT_FILE"
+fi
+
+ls -lh "$OUT_FILE"

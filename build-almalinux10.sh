@@ -1,10 +1,21 @@
 #!/bin/bash
 set -euo pipefail
 
-if [ "$(uname -m)" != "x86_64" ]; then
-    echo "build-almalinux10.sh builds amd64 images and must run on an x86_64 host (got $(uname -m))" >&2
-    exit 1
-fi
+UNAME_M="$(uname -m)"
+case "$UNAME_M" in
+    x86_64)
+        ARCH="amd64"
+        K3S_ASSET="k3s"
+        ;;
+    aarch64)
+        ARCH="arm64"
+        K3S_ASSET="k3s-arm64"
+        ;;
+    *)
+        echo "build-almalinux10.sh supports x86_64 and aarch64 hosts (got $UNAME_M)" >&2
+        exit 1
+        ;;
+esac
 
 K3S_VERSION="${K3S_VERSION:-v1.37.4+k3s1}"
 HELM_VERSION="${HELM_VERSION:-v3.22.2}"
@@ -14,11 +25,11 @@ WORK="${WORK:-$SCRIPT_DIR}"
 mkdir -p "$WORK"
 R="$WORK/rootfs"
 TAG_VERSION="${K3S_VERSION//+/-}"
-OUT="${OUT:-$WORK/almalinux10-k3s-${TAG_VERSION}-amd64.ext4}"
-K3S_BIN="$WORK/k3s-${K3S_VERSION}-amd64"
-HELM_TGZ="$WORK/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+OUT="${OUT:-$WORK/almalinux10-k3s-${TAG_VERSION}-${ARCH}.ext4}"
+K3S_BIN="$WORK/k3s-${K3S_VERSION}-${ARCH}"
+HELM_TGZ="$WORK/helm-${HELM_VERSION}-linux-${ARCH}.tar.gz"
 CILIUM_TGZ="$WORK/cilium-${CILIUM_VERSION}.tgz"
-CALLBACK_BIN="$WORK/latticeve-k3s-callback"
+CALLBACK_BIN="$WORK/latticeve-k3s-callback-${ARCH}"
 
 download() {
     local url="$1" dest="$2" tmp
@@ -31,11 +42,11 @@ download() {
 }
 
 if [ ! -f "$K3S_BIN" ]; then
-    download "https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}/k3s" "$K3S_BIN"
+    download "https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}/${K3S_ASSET}" "$K3S_BIN"
     chmod +x "$K3S_BIN"
 fi
 if [ ! -f "$HELM_TGZ" ]; then
-    download "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" "$HELM_TGZ"
+    download "https://get.helm.sh/helm-${HELM_VERSION}-linux-${ARCH}.tar.gz" "$HELM_TGZ"
 fi
 if [ ! -f "$CILIUM_TGZ" ]; then
     download "https://helm.cilium.io/cilium-${CILIUM_VERSION}.tgz" "$CILIUM_TGZ"
@@ -43,10 +54,10 @@ fi
 if [ ! -x "$CALLBACK_BIN" ] || [ "$SCRIPT_DIR/latticeve-k3s-callback.go" -nt "$CALLBACK_BIN" ]; then
     if ! command -v go >/dev/null 2>&1; then
         echo "missing $CALLBACK_BIN; build the callback with Go:" >&2
-        echo "  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o $CALLBACK_BIN $SCRIPT_DIR/latticeve-k3s-callback.go" >&2
+        echo "  CGO_ENABLED=0 GOOS=linux GOARCH=${ARCH} go build -trimpath -o $CALLBACK_BIN $SCRIPT_DIR/latticeve-k3s-callback.go" >&2
         exit 1
     fi
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$CALLBACK_BIN" "$SCRIPT_DIR/latticeve-k3s-callback.go"
+    CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o "$CALLBACK_BIN" "$SCRIPT_DIR/latticeve-k3s-callback.go"
     chmod +x "$CALLBACK_BIN"
 fi
 
@@ -80,8 +91,8 @@ install -m0755 "$K3S_BIN" "$R/usr/local/bin/k3s"
 ln -sf /usr/local/bin/k3s "$R/usr/local/bin/kubectl"
 helm_dir="$(mktemp -d)"
 trap 'rm -rf "$helm_dir"' EXIT
-tar -xzf "$HELM_TGZ" -C "$helm_dir" linux-amd64/helm
-install -m0755 "$helm_dir/linux-amd64/helm" "$R/usr/local/bin/helm"
+tar -xzf "$HELM_TGZ" -C "$helm_dir" "linux-${ARCH}/helm"
+install -m0755 "$helm_dir/linux-${ARCH}/helm" "$R/usr/local/bin/helm"
 install -m0644 "$CILIUM_TGZ" "$R/usr/local/share/latticeve/cilium.tgz"
 install -m0755 "$CALLBACK_BIN" "$R/usr/local/bin/latticeve-k3s-callback"
 install -m0755 "$SCRIPT_DIR/k3s-bootstrap" "$R/usr/local/libexec/latticeve/k3s-bootstrap"
@@ -174,6 +185,7 @@ ln -sf /etc/systemd/system/k3s.service "$R/etc/systemd/system/multi-user.target.
 ln -sf /etc/systemd/system/latticeve-k3s-callback.service "$R/etc/systemd/system/multi-user.target.wants/latticeve-k3s-callback.service"
 ln -sf /etc/systemd/system/cilium-bootstrap.service "$R/etc/systemd/system/multi-user.target.wants/cilium-bootstrap.service"
 ln -sf /dev/null "$R/etc/systemd/system/serial-getty@ttyS0.service"
+ln -sf /dev/null "$R/etc/systemd/system/serial-getty@ttyAMA0.service"
 ln -sf /dev/null "$R/etc/systemd/system/getty@tty1.service"
 
 mkdir -p "$R/etc/sysctl.d"

@@ -1,18 +1,19 @@
 #!/bin/bash
 set -euo pipefail
 
-# Generate the LatticeVE K3s image catalog manifest for one release.
+# Generate the LatticeVE K3s image catalog manifest for one architecture release.
 #
 # Required:
 #   K3S_VERSION      K3s release (for example v1.37.4+k3s1)
 #   ROOTFS_PATH      Path to the built ext4 rootfs image
 #   ROOTFS_URL       Public HTTPS URL where the rootfs image will be published
-#   KERNEL_VERSION   Kernel version (for example 6.1.155)
-#   KERNEL_PATH      Path to the built vmlinux kernel
+#   KERNEL_VERSION   Kernel version (for example 6.18.71)
+#   KERNEL_PATH      Path to the built Firecracker kernel (vmlinux or Image)
 #   KERNEL_URL       Public HTTPS URL where the kernel will be published
 # Optional:
-#   TEMPLATE_NAME    Template name (default: almalinux10-k3s-<version>-amd64)
-#   TEMPLATE_OS_TYPE Template OS type (default: almalinux-10-k3s)
+#   ARCH             CPU architecture: amd64 or arm64 (default: amd64)
+#   TEMPLATE_NAME    Template name (default: almalinux10-k3s-<version>-<arch>)
+#   TEMPLATE_OS_TYPE Template OS type (default: linux)
 #   MINIMUM_CPUS     Minimum vCPUs (default: 1)
 #   MINIMUM_MEMORY_BYTES Minimum memory in bytes (default: 536870912)
 #   CILIUM_VERSION   Embedded Cilium version (default: 1.20.6)
@@ -32,14 +33,23 @@ for required_file in ROOTFS_PATH KERNEL_PATH; do
     fi
 done
 
+ARCH="${ARCH:-amd64}"
+case "$ARCH" in
+    amd64|arm64) ;;
+    *)
+        echo "unsupported ARCH: $ARCH (must be amd64 or arm64)" >&2
+        exit 1
+        ;;
+esac
+
 if ! command -v jq >/dev/null 2>&1; then
     echo "generate-manifest.sh requires jq" >&2
     exit 1
 fi
 
 TAG_VERSION="${K3S_VERSION//+/-}"
-TEMPLATE_NAME="${TEMPLATE_NAME:-almalinux10-k3s-${TAG_VERSION}-amd64}"
-TEMPLATE_OS_TYPE="${TEMPLATE_OS_TYPE:-almalinux-10-k3s}"
+TEMPLATE_NAME="${TEMPLATE_NAME:-almalinux10-k3s-${TAG_VERSION}-${ARCH}}"
+TEMPLATE_OS_TYPE="${TEMPLATE_OS_TYPE:-linux}"
 MINIMUM_CPUS="${MINIMUM_CPUS:-1}"
 MINIMUM_MEMORY_BYTES="${MINIMUM_MEMORY_BYTES:-536870912}"
 CILIUM_VERSION="${CILIUM_VERSION:-1.20.6}"
@@ -62,7 +72,7 @@ kernel_size=$(file_size "$KERNEL_PATH")
 jq -n \
     --arg k3s_version "$K3S_VERSION" \
     --arg format "firecracker_ext4" \
-    --arg arch "amd64" \
+    --arg arch "$ARCH" \
     --arg name "$TEMPLATE_NAME" \
     --arg os_type "$TEMPLATE_OS_TYPE" \
     --argjson minimum_cpus "$MINIMUM_CPUS" \
