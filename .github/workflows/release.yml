@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           version="${INPUT_VERSION:-}"
           if [ -z "$version" ]; then
-            version=$(curl -fsSL --retry 3 https://update.k3s.io/v1-release/channels/stable | jq -r '.data.latest // empty')
+            version=$(curl -fsSL --retry 3 -H 'Accept: application/json' https://update.k3s.io/v1-release/channels/stable | jq -r '.tag_name // .data.latest // empty')
           fi
           if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$'; then
             echo "invalid K3s version: $version" >&2
@@ -269,7 +269,7 @@ jobs:
 
           # Keep GitHub's "latest" release pointing at the newest K3s version,
           # including when an older version is rebuilt manually.
-          versions=$(gh release list --limit 100 --exclude-pre-releases --json tagName --jq '.[].tagName' | sed 's/^k3s-//')
+          versions=$(gh release list --limit 100 --exclude-pre-releases --json tagName --jq '.[] | select(.tagName | startswith("k3s-")) | .tagName' | sed 's/^k3s-//')
           newest=$(printf '%s\n' "$versions" | sort -V | tail -n1)
           if [ "$newest" = "$TAG_VERSION" ]; then
             gh release edit "$RELEASE_TAG" --latest
