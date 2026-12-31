@@ -1,0 +1,279 @@
+name: release
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      k3s_version:
+        description: "K3s version (e.g. v1.37.4+k3s1); defaults to the stable channel"
+        required: false
+        type: string
+      force:
+        description: "Rebuild the rootfs even if the release already exists"
+        required: false
+        default: false
+        type: boolean
+      build_kernel:
+        description: "Force rebuilding the Firecracker kernel"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: k3s-image-release
+  cancel-in-progress: false
+
+env:
+  KERNEL_VERSION: "6.1.155"
+  HELM_VERSION: "v3.22.2"
+  CILIUM_VERSION: "1.20.6"
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      build_image: ${{ steps.resolve.outputs.build_image }}
+      build_kernel: ${{ steps.resolve.outputs.build_kernel }}
+      kernel_tag: ${{ steps.resolve.outputs.kernel_tag }}
+      kernel_asset: ${{ steps.resolve.outputs.kernel_asset }}
+      rootfs_asset: ${{ steps.resolve.outputs.rootfs_asset }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve K3s version and release work
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.k3s_version }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_BUILD_KERNEL: ${{ inputs.build_kernel }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-}"
+          if [ -z "$version" ]; then
+            version=$(curl -fsSL --retry 3 -H 'Accept: application/json' https://update.k3s.io/v1-release/channels/stable | jq -r '.tag_name // .data.latest // empty')
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$'; then
+            echo "invalid K3s version: $version" >&2
+            exit 1
+          fi
+          tag="${version//+/-}"
+          release_tag="k3s-${tag}"
+          rootfs_asset="almalinux10-k3s-${tag}-amd64.ext4"
+          kernel_tag="kernel-v${KERNEL_VERSION}"
+          kernel_asset="vmlinux-${KERNEL_VERSION}-k8s"
+
+          build_image=true
+          if [ "${INPUT_FORCE:-false}" != "true" ] && gh release view "$release_tag" >/dev/null 2>&1; then
+            echo "release $release_tag already exists; skipping image build"
+            build_image=false
+          fi
+
+          build_kernel=false
+          if [ "${INPUT_BUILD_KERNEL:-false}" = "true" ]; then
+            build_kernel=true
+          elif ! gh release view "$kernel_tag" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$kernel_asset"; then
+            build_kernel=true
+          fi
+
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "build_image=$build_image"
+            echo "build_kernel=$build_kernel"
+            echo "kernel_tag=$kernel_tag"
+            echo "kernel_asset=$kernel_asset"
+            echo "rootfs_asset=$rootfs_asset"
+          } >> "$GITHUB_OUTPUT"
+
+  build-kernel:
+    needs: resolve
+    if: needs.resolve.outputs.build_kernel == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison bc libssl-dev libelf-dev \
+            dwarves xz-utils curl ca-certificates
+
+      - name: Build Firecracker kernel
+        env:
+          WORK: ${{ runner.temp }}/kernel
+        run: |
+          set -euo pipefail
+          KVER="$KERNEL_VERSION" WORK="$WORK" ./build-kernel.sh
+          cd "$WORK"
+          sha256sum "vmlinux-${KERNEL_VERSION}-k8s" > "vmlinux-${KERNEL_VERSION}-k8s.sha256"
+
+      - name: Publish kernel prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          kernel_tag="${{ needs.resolve.outputs.kernel_tag }}"
+          kernel_asset="${{ needs.resolve.outputs.kernel_asset }}"
+          work="${{ runner.temp }}/kernel"
+          if ! gh release view "$kernel_tag" >/dev/null 2>&1; then
+            gh release create "$kernel_tag" \
+              --title "Firecracker kernel ${KERNEL_VERSION}" \
+              --notes "LatticeVE Firecracker guest kernel ${KERNEL_VERSION} built from build-kernel.sh." \
+              --prerelease \
+              --target "$GITHUB_SHA"
+          fi
+          gh release upload "$kernel_tag" \
+            "$work/$kernel_asset" \
+            "$work/$kernel_asset.sha256" \
+            --clobber
+
+  build-image:
+    needs: [resolve, build-kernel]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.build_image == 'true' && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build AlmaLinux 10 K3s rootfs
+        env:
+          K3S_VERSION: ${{ needs.resolve.outputs.version }}
+          WORK: ${{ runner.temp }}/rootfs-build
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$WORK:/work" \
+            -w /work \
+            -e K3S_VERSION="$K3S_VERSION" \
+            -e HELM_VERSION="$HELM_VERSION" \
+            -e CILIUM_VERSION="$CILIUM_VERSION" \
+            almalinux:10 bash -lc '
+              set -euo pipefail
+              dnf -y install dnf-plugins-core tar gzip curl e2fsprogs findutils util-linux golang jq shadow-utils
+              WORK=/work /src/build-almalinux10.sh
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rootfs
+          path: ${{ runner.temp }}/rootfs-build/*.ext4
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [resolve, build-kernel, build-image]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.build_image == 'true' && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') && needs.build-image.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rootfs
+          path: ${{ runner.temp }}/rootfs
+
+      - name: Download kernel asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_TAG: ${{ needs.resolve.outputs.kernel_tag }}
+          KERNEL_ASSET: ${{ needs.resolve.outputs.kernel_asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kernel"
+          gh release download "$KERNEL_TAG" --pattern "$KERNEL_ASSET" --dir "$RUNNER_TEMP/kernel"
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Generate manifest and catalog index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: k3s-${{ needs.resolve.outputs.tag }}
+          K3S_VERSION: ${{ needs.resolve.outputs.version }}
+          ROOTFS_ASSET: ${{ needs.resolve.outputs.rootfs_asset }}
+          KERNEL_TAG: ${{ needs.resolve.outputs.kernel_tag }}
+          KERNEL_ASSET: ${{ needs.resolve.outputs.kernel_asset }}
+          TAG_VERSION: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rootfs="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET"
+          kernel="$RUNNER_TEMP/kernel/$KERNEL_ASSET"
+          test -s "$rootfs"
+          test -s "$kernel"
+
+          rootfs_url="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ROOTFS_ASSET}"
+          kernel_url="https://github.com/${REPO}/releases/download/${KERNEL_TAG}/${KERNEL_ASSET}"
+          K3S_VERSION="$K3S_VERSION" \
+          ROOTFS_PATH="$rootfs" \
+          ROOTFS_URL="$rootfs_url" \
+          KERNEL_VERSION="$KERNEL_VERSION" \
+          KERNEL_PATH="$kernel" \
+          KERNEL_URL="$kernel_url" \
+          CILIUM_VERSION="$CILIUM_VERSION" \
+          HELM_VERSION="$HELM_VERSION" \
+          TEMPLATE_NAME="almalinux10-k3s-${TAG_VERSION}-amd64" \
+            ./generate-manifest.sh > manifest.json
+
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          cp manifest.json "$tmpdir/current.json"
+          files=("$tmpdir/current.json")
+          i=0
+          for tag in $(gh release list --limit 100 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease == false) | .tagName'); do
+            [ "$tag" = "$RELEASE_TAG" ] && continue
+            if ! gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx manifest.json; then
+              continue
+            fi
+            mkdir -p "$tmpdir/$i"
+            gh release download "$tag" --pattern manifest.json --dir "$tmpdir/$i"
+            files+=("$tmpdir/$i/manifest.json")
+            i=$((i + 1))
+          done
+          jq -s '{schema: 1, images: (map(.images // []) | add // [] | unique_by(.k3s_version + "/" + .format))}' \
+            "${files[@]}" > index.json
+
+          rootfs_sha=$(sha256sum "$rootfs" | awk '{print $1}')
+          {
+            echo "${rootfs_sha}  ${ROOTFS_ASSET}"
+            echo "$(sha256sum manifest.json | awk '{print $1}')  manifest.json"
+            echo "$(sha256sum index.json | awk '{print $1}')  index.json"
+          } > SHA256SUMS
+
+          cosign sign-blob --yes \
+            --bundle SHA256SUMS.sigstore.json \
+            --output-signature SHA256SUMS.sig \
+            --output-certificate SHA256SUMS.pem \
+            SHA256SUMS
+
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "K3s ${K3S_VERSION} AlmaLinux 10 image" \
+              --notes "LatticeVE K3s ${K3S_VERSION} AlmaLinux 10 Firecracker rootfs and image catalog manifest." \
+              --target "$GITHUB_SHA"
+          fi
+          gh release upload "$RELEASE_TAG" \
+            "$rootfs" manifest.json index.json SHA256SUMS SHA256SUMS.sigstore.json SHA256SUMS.sig SHA256SUMS.pem \
+            --clobber
+
+          # Keep GitHub's "latest" release pointing at the newest K3s version,
+          # including when an older version is rebuilt manually.
+          versions=$(gh release list --limit 100 --exclude-pre-releases --json tagName --jq '.[] | select(.tagName | startswith("k3s-")) | .tagName' | sed 's/^k3s-//')
+          newest=$(printf '%s\n' "$versions" | sort -V | tail -n1)
+          if [ "$newest" = "$TAG_VERSION" ]; then
+            gh release edit "$RELEASE_TAG" --latest
+          elif [ -n "$newest" ]; then
+            gh release upload "k3s-${newest}" index.json --clobber
+            gh release edit "k3s-${newest}" --latest
+          fi
