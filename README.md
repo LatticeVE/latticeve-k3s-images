@@ -6,7 +6,7 @@ The image tooling is designed for the LatticeVE controller and host agent: Firec
 
 ## Contents
 
-- `build-kernel.sh` — Downloads a Linux kernel source and Firecracker CI config, enables K3s/Cilium networking and BTF options, and builds `vmlinux-<version>-k8s`.
+- `build-kernel.sh` — Downloads a Linux kernel source and Firecracker v1.19.0 guest config, enables K3s/Cilium networking and BTF options, and builds `vmlinux-<version>-k8s-amd64` (`x86_64`) or `Image-<version>-k8s-arm64` (`aarch64`).
 - `build-almalinux10.sh` — Builds an AlmaLinux 10 ext4 rootfs with K3s, Helm, the Cilium chart, and LatticeVE bootstrap services.
 - `generate-manifest.sh` — Emits the catalog manifest for one image and its paired Firecracker kernel, including SHA-256 checksums.
 - `.github/workflows/release.yml` — Scheduled/manual release pipeline that publishes versioned rootfs, kernel, `manifest.json`, and `index.json` assets.
@@ -16,7 +16,7 @@ The image tooling is designed for the LatticeVE controller and host agent: Firec
 
 ## Requirements
 
-Both build scripts generate `x86_64`/`amd64` artifacts and must run on an `x86_64` Linux host.
+Both build scripts support native `x86_64` (`amd64`) and `aarch64` (`arm64`) Linux hosts.
 
 For `build-kernel.sh`:
 
@@ -38,10 +38,10 @@ For `build-almalinux10.sh`:
 ./build-kernel.sh
 ```
 
-The script defaults to `KVER=6.1.155` and writes `vmlinux-${KVER}-k8s` under `WORK` (default `/tmp/fc-kernel`). Override `KVER` or `WORK` as needed:
+The script defaults to `KVER=6.18.71` and `FIRECRACKER_VERSION=v1.19.0`, writing `vmlinux-${KVER}-k8s-amd64` on `x86_64` or `Image-${KVER}-k8s-arm64` on `aarch64` under `WORK` (default `/tmp/fc-kernel`). Override `KVER`, `FIRECRACKER_VERSION`, or `WORK` as needed:
 
 ```sh
-WORK=/var/tmp/latticeve-images KVER=6.1.155 ./build-kernel.sh
+WORK=/var/tmp/latticeve-images KVER=6.18.71 ./build-kernel.sh
 ```
 
 ### AlmaLinux 10 rootfs
@@ -59,7 +59,7 @@ The script downloads and embeds:
 - Cilium chart (`CILIUM_VERSION`, default `1.20.6`)
 - `latticeve-k3s-callback` (compiled from source when Go is available)
 
-The output is `almalinux10-k3s-${K3S_VERSION//+/-}-amd64.ext4` in `WORK` (for example `almalinux10-k3s-v1.37.4-k3s1-amd64.ext4`). The image includes systemd units for `k3s-bootstrap`, `k3s`, `latticeve-k3s-callback`, and `cilium-bootstrap`.
+The output is `almalinux10-k3s-${K3S_VERSION//+/-}-${ARCH}.ext4` in `WORK` (for example `almalinux10-k3s-v1.37.4-k3s1-amd64.ext4` or `almalinux10-k3s-v1.37.4-k3s1-arm64.ext4`). The image includes systemd units for `k3s-bootstrap`, `k3s`, `latticeve-k3s-callback`, and `cilium-bootstrap`.
 
 ## Runtime configuration
 
@@ -93,10 +93,12 @@ gh workflow run release.yml -f k3s_version=v1.37.4+k3s1
 
 The workflow:
 
-- Builds the rootfs in an AlmaLinux 10 container and publishes
-  `almalinux10-k3s-<version>-amd64.ext4` under a `k3s-<version>` release.
-- Builds and publishes the paired kernel once under the `kernel-v<kernel>`
-  prerelease; later image releases reuse that asset.
+- Builds `amd64` and `arm64` rootfs images in AlmaLinux 10 containers and publishes
+  `almalinux10-k3s-<version>-amd64.ext4` and `almalinux10-k3s-<version>-arm64.ext4`
+  under a `k3s-<version>` release.
+- Builds and publishes the paired kernels (`vmlinux-<kernel>-k8s-amd64` and
+  `Image-<kernel>-k8s-arm64`) once under the `kernel-v<kernel>` prerelease;
+  later image releases reuse those assets.
 - Uploads `manifest.json` (one image), `index.json` (all published versions),
   and `SHA256SUMS`.
 - Marks the newest K3s release as GitHub's latest release, which keeps the

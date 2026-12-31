@@ -15,7 +15,7 @@ on:
         default: false
         type: boolean
       build_kernel:
-        description: "Force rebuilding the Firecracker kernel"
+        description: "Force rebuilding the Firecracker kernels"
         required: false
         default: false
         type: boolean
@@ -29,7 +29,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  KERNEL_VERSION: "6.1.155"
+  KERNEL_VERSION: "6.18.71"
+  FIRECRACKER_VERSION: "v1.19.0"
   HELM_VERSION: "v3.22.2"
   CILIUM_VERSION: "1.20.6"
 
@@ -40,10 +41,13 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       build_image: ${{ steps.resolve.outputs.build_image }}
-      build_kernel: ${{ steps.resolve.outputs.build_kernel }}
+      build_kernel_amd64: ${{ steps.resolve.outputs.build_kernel_amd64 }}
+      build_kernel_arm64: ${{ steps.resolve.outputs.build_kernel_arm64 }}
       kernel_tag: ${{ steps.resolve.outputs.kernel_tag }}
-      kernel_asset: ${{ steps.resolve.outputs.kernel_asset }}
-      rootfs_asset: ${{ steps.resolve.outputs.rootfs_asset }}
+      kernel_asset_amd64: ${{ steps.resolve.outputs.kernel_asset_amd64 }}
+      kernel_asset_arm64: ${{ steps.resolve.outputs.kernel_asset_arm64 }}
+      rootfs_asset_amd64: ${{ steps.resolve.outputs.rootfs_asset_amd64 }}
+      rootfs_asset_arm64: ${{ steps.resolve.outputs.rootfs_asset_arm64 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -66,86 +70,162 @@ jobs:
           fi
           tag="${version//+/-}"
           release_tag="k3s-${tag}"
-          rootfs_asset="almalinux10-k3s-${tag}-amd64.ext4"
+          rootfs_asset_amd64="almalinux10-k3s-${tag}-amd64.ext4"
+          rootfs_asset_arm64="almalinux10-k3s-${tag}-arm64.ext4"
           kernel_tag="kernel-v${KERNEL_VERSION}"
-          kernel_asset="vmlinux-${KERNEL_VERSION}-k8s"
+          kernel_asset_amd64="vmlinux-${KERNEL_VERSION}-k8s-amd64"
+          kernel_asset_arm64="Image-${KERNEL_VERSION}-k8s-arm64"
 
           build_image=true
           if [ "${INPUT_FORCE:-false}" != "true" ] && gh release view "$release_tag" >/dev/null 2>&1; then
-            echo "release $release_tag already exists; skipping image build"
-            build_image=false
+            existing_assets=$(gh release view "$release_tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
+            if printf '%s\n' "$existing_assets" | grep -qx "$rootfs_asset_amd64" && printf '%s\n' "$existing_assets" | grep -qx "$rootfs_asset_arm64"; then
+              echo "release $release_tag already has amd64 and arm64 rootfs assets; skipping image build"
+              build_image=false
+            fi
           fi
 
-          build_kernel=false
+          existing_kernels=$(gh release view "$kernel_tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          build_kernel_amd64=false
+          build_kernel_arm64=false
           if [ "${INPUT_BUILD_KERNEL:-false}" = "true" ]; then
-            build_kernel=true
-          elif ! gh release view "$kernel_tag" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$kernel_asset"; then
-            build_kernel=true
+            build_kernel_amd64=true
+            build_kernel_arm64=true
+          else
+            if ! printf '%s\n' "$existing_kernels" | grep -qx "$kernel_asset_amd64"; then
+              build_kernel_amd64=true
+            fi
+            if ! printf '%s\n' "$existing_kernels" | grep -qx "$kernel_asset_arm64"; then
+              build_kernel_arm64=true
+            fi
           fi
 
           {
             echo "version=$version"
             echo "tag=$tag"
             echo "build_image=$build_image"
-            echo "build_kernel=$build_kernel"
+            echo "build_kernel_amd64=$build_kernel_amd64"
+            echo "build_kernel_arm64=$build_kernel_arm64"
             echo "kernel_tag=$kernel_tag"
-            echo "kernel_asset=$kernel_asset"
-            echo "rootfs_asset=$rootfs_asset"
+            echo "kernel_asset_amd64=$kernel_asset_amd64"
+            echo "kernel_asset_arm64=$kernel_asset_arm64"
+            echo "rootfs_asset_amd64=$rootfs_asset_amd64"
+            echo "rootfs_asset_arm64=$rootfs_asset_arm64"
           } >> "$GITHUB_OUTPUT"
 
   build-kernel:
     needs: resolve
-    if: needs.resolve.outputs.build_kernel == 'true'
-    runs-on: ubuntu-latest
+    if: needs.resolve.outputs.build_kernel_amd64 == 'true' || needs.resolve.outputs.build_kernel_arm64 == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            asset: vmlinux-6.18.71-k8s-amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            asset: Image-6.18.71-k8s-arm64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
+      - name: Check if architecture kernel build is needed
+        id: check
+        env:
+          BUILD_AMD64: ${{ needs.resolve.outputs.build_kernel_amd64 }}
+          BUILD_ARM64: ${{ needs.resolve.outputs.build_kernel_arm64 }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [ "$ARCH" = "amd64" ] && [ "$BUILD_AMD64" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [ "$ARCH" = "arm64" ] && [ "$BUILD_ARM64" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.check.outputs.run == 'true'
 
       - name: Install kernel build dependencies
+        if: steps.check.outputs.run == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential flex bison bc libssl-dev libelf-dev \
-            dwarves xz-utils curl ca-certificates
+            dwarves xz-utils curl ca-certificates binutils
 
-      - name: Build Firecracker kernel
+      - name: Build Firecracker kernel (${{ matrix.arch }})
+        if: steps.check.outputs.run == 'true'
         env:
           WORK: ${{ runner.temp }}/kernel
         run: |
           set -euo pipefail
-          KVER="$KERNEL_VERSION" WORK="$WORK" ./build-kernel.sh
+          KVER="$KERNEL_VERSION" FIRECRACKER_VERSION="$FIRECRACKER_VERSION" WORK="$WORK" ./build-kernel.sh
           cd "$WORK"
-          sha256sum "vmlinux-${KERNEL_VERSION}-k8s" > "vmlinux-${KERNEL_VERSION}-k8s.sha256"
+          sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.run == 'true'
+        with:
+          name: kernel-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/kernel/${{ matrix.asset }}
+            ${{ runner.temp }}/kernel/${{ matrix.asset }}.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-kernel:
+    needs: [resolve, build-kernel]
+    if: ${{ always() && needs.resolve.result == 'success' && (needs.resolve.outputs.build_kernel_amd64 == 'true' || needs.resolve.outputs.build_kernel_arm64 == 'true') && needs.build-kernel.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        if: needs.resolve.outputs.build_kernel_amd64 == 'true'
+        with:
+          name: kernel-amd64
+          path: ${{ runner.temp }}/kernels
+
+      - uses: actions/download-artifact@v4
+        if: needs.resolve.outputs.build_kernel_arm64 == 'true'
+        with:
+          name: kernel-arm64
+          path: ${{ runner.temp }}/kernels
 
       - name: Publish kernel prerelease
         env:
           GH_TOKEN: ${{ github.token }}
+          KERNEL_TAG: ${{ needs.resolve.outputs.kernel_tag }}
         run: |
           set -euo pipefail
-          kernel_tag="${{ needs.resolve.outputs.kernel_tag }}"
-          kernel_asset="${{ needs.resolve.outputs.kernel_asset }}"
-          work="${{ runner.temp }}/kernel"
-          if ! gh release view "$kernel_tag" >/dev/null 2>&1; then
-            gh release create "$kernel_tag" \
-              --title "Firecracker kernel ${KERNEL_VERSION}" \
-              --notes "LatticeVE Firecracker guest kernel ${KERNEL_VERSION} built from build-kernel.sh." \
+          if ! gh release view "$KERNEL_TAG" >/dev/null 2>&1; then
+            gh release create "$KERNEL_TAG" \
+              --title "Firecracker kernel ${KERNEL_VERSION} (amd64 + arm64)" \
+              --notes "LatticeVE Firecracker guest kernels (${KERNEL_VERSION}, Firecracker ${FIRECRACKER_VERSION} configs) built from build-kernel.sh." \
               --prerelease \
               --target "$GITHUB_SHA"
           fi
-          gh release upload "$kernel_tag" \
-            "$work/$kernel_asset" \
-            "$work/$kernel_asset.sha256" \
-            --clobber
+          gh release upload "$KERNEL_TAG" "$RUNNER_TEMP"/kernels/* --clobber
 
   build-image:
-    needs: [resolve, build-kernel]
-    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.build_image == 'true' && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') }}
-    runs-on: ubuntu-latest
+    needs: [resolve, publish-kernel]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.build_image == 'true' && (needs.publish-kernel.result == 'success' || needs.publish-kernel.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build AlmaLinux 10 K3s rootfs
+      - name: Build AlmaLinux 10 K3s rootfs (${{ matrix.arch }})
         env:
           K3S_VERSION: ${{ needs.resolve.outputs.version }}
           WORK: ${{ runner.temp }}/rootfs-build
@@ -167,64 +247,93 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rootfs
+          name: rootfs-${{ matrix.arch }}
           path: ${{ runner.temp }}/rootfs-build/*.ext4
           if-no-files-found: error
           retention-days: 1
 
   publish:
-    needs: [resolve, build-kernel, build-image]
-    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.build_image == 'true' && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') && needs.build-image.result == 'success' }}
+    needs: [resolve, publish-kernel, build-image]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.build_image == 'true' && (needs.publish-kernel.result == 'success' || needs.publish-kernel.result == 'skipped') && needs.build-image.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: rootfs
+          name: rootfs-amd64
           path: ${{ runner.temp }}/rootfs
 
-      - name: Download kernel asset
+      - uses: actions/download-artifact@v4
+        with:
+          name: rootfs-arm64
+          path: ${{ runner.temp }}/rootfs
+
+      - name: Download kernel assets
         env:
           GH_TOKEN: ${{ github.token }}
           KERNEL_TAG: ${{ needs.resolve.outputs.kernel_tag }}
-          KERNEL_ASSET: ${{ needs.resolve.outputs.kernel_asset }}
+          KERNEL_ASSET_AMD64: ${{ needs.resolve.outputs.kernel_asset_amd64 }}
+          KERNEL_ASSET_ARM64: ${{ needs.resolve.outputs.kernel_asset_arm64 }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/kernel"
-          gh release download "$KERNEL_TAG" --pattern "$KERNEL_ASSET" --dir "$RUNNER_TEMP/kernel"
+          gh release download "$KERNEL_TAG" --pattern "$KERNEL_ASSET_AMD64" --dir "$RUNNER_TEMP/kernel"
+          gh release download "$KERNEL_TAG" --pattern "$KERNEL_ASSET_ARM64" --dir "$RUNNER_TEMP/kernel"
 
       - uses: sigstore/cosign-installer@v3
 
-      - name: Generate manifest and catalog index
+      - name: Generate multi-arch manifest and catalog index
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RELEASE_TAG: k3s-${{ needs.resolve.outputs.tag }}
           K3S_VERSION: ${{ needs.resolve.outputs.version }}
-          ROOTFS_ASSET: ${{ needs.resolve.outputs.rootfs_asset }}
+          ROOTFS_ASSET_AMD64: ${{ needs.resolve.outputs.rootfs_asset_amd64 }}
+          ROOTFS_ASSET_ARM64: ${{ needs.resolve.outputs.rootfs_asset_arm64 }}
           KERNEL_TAG: ${{ needs.resolve.outputs.kernel_tag }}
-          KERNEL_ASSET: ${{ needs.resolve.outputs.kernel_asset }}
+          KERNEL_ASSET_AMD64: ${{ needs.resolve.outputs.kernel_asset_amd64 }}
+          KERNEL_ASSET_ARM64: ${{ needs.resolve.outputs.kernel_asset_arm64 }}
           TAG_VERSION: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
-          rootfs="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET"
-          kernel="$RUNNER_TEMP/kernel/$KERNEL_ASSET"
-          test -s "$rootfs"
-          test -s "$kernel"
+          rootfs_amd64="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET_AMD64"
+          rootfs_arm64="$RUNNER_TEMP/rootfs/$ROOTFS_ASSET_ARM64"
+          kernel_amd64="$RUNNER_TEMP/kernel/$KERNEL_ASSET_AMD64"
+          kernel_arm64="$RUNNER_TEMP/kernel/$KERNEL_ASSET_ARM64"
+          test -s "$rootfs_amd64"
+          test -s "$rootfs_arm64"
+          test -s "$kernel_amd64"
+          test -s "$kernel_arm64"
 
-          rootfs_url="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ROOTFS_ASSET}"
-          kernel_url="https://github.com/${REPO}/releases/download/${KERNEL_TAG}/${KERNEL_ASSET}"
+          ARCH="amd64" \
           K3S_VERSION="$K3S_VERSION" \
-          ROOTFS_PATH="$rootfs" \
-          ROOTFS_URL="$rootfs_url" \
+          ROOTFS_PATH="$rootfs_amd64" \
+          ROOTFS_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ROOTFS_ASSET_AMD64}" \
           KERNEL_VERSION="$KERNEL_VERSION" \
-          KERNEL_PATH="$kernel" \
-          KERNEL_URL="$kernel_url" \
+          KERNEL_PATH="$kernel_amd64" \
+          KERNEL_URL="https://github.com/${REPO}/releases/download/${KERNEL_TAG}/${KERNEL_ASSET_AMD64}" \
           CILIUM_VERSION="$CILIUM_VERSION" \
           HELM_VERSION="$HELM_VERSION" \
           TEMPLATE_NAME="almalinux10-k3s-${TAG_VERSION}-amd64" \
-            ./generate-manifest.sh > manifest.json
+          TEMPLATE_OS_TYPE="linux" \
+            ./generate-manifest.sh > manifest-amd64.json
+
+          ARCH="arm64" \
+          K3S_VERSION="$K3S_VERSION" \
+          ROOTFS_PATH="$rootfs_arm64" \
+          ROOTFS_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ROOTFS_ASSET_ARM64}" \
+          KERNEL_VERSION="$KERNEL_VERSION" \
+          KERNEL_PATH="$kernel_arm64" \
+          KERNEL_URL="https://github.com/${REPO}/releases/download/${KERNEL_TAG}/${KERNEL_ASSET_ARM64}" \
+          CILIUM_VERSION="$CILIUM_VERSION" \
+          HELM_VERSION="$HELM_VERSION" \
+          TEMPLATE_NAME="almalinux10-k3s-${TAG_VERSION}-arm64" \
+          TEMPLATE_OS_TYPE="linux" \
+            ./generate-manifest.sh > manifest-arm64.json
+
+          jq -s '{schema: 1, images: (map(.images // []) | add // [])}' \
+            manifest-amd64.json manifest-arm64.json > manifest.json
 
           tmpdir=$(mktemp -d)
           trap 'rm -rf "$tmpdir"' EXIT
@@ -241,12 +350,12 @@ jobs:
             files+=("$tmpdir/$i/manifest.json")
             i=$((i + 1))
           done
-          jq -s '{schema: 1, images: (map(.images // []) | add // [] | unique_by(.k3s_version + "/" + .format))}' \
+          jq -s '{schema: 1, images: (map(.images // []) | add // [] | unique_by(.k3s_version + "/" + .format + "/" + .arch))}' \
             "${files[@]}" > index.json
 
-          rootfs_sha=$(sha256sum "$rootfs" | awk '{print $1}')
           {
-            echo "${rootfs_sha}  ${ROOTFS_ASSET}"
+            echo "$(sha256sum "$rootfs_amd64" | awk '{print $1}')  ${ROOTFS_ASSET_AMD64}"
+            echo "$(sha256sum "$rootfs_arm64" | awk '{print $1}')  ${ROOTFS_ASSET_ARM64}"
             echo "$(sha256sum manifest.json | awk '{print $1}')  manifest.json"
             echo "$(sha256sum index.json | awk '{print $1}')  index.json"
           } > SHA256SUMS
@@ -259,12 +368,12 @@ jobs:
 
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" \
-              --title "K3s ${K3S_VERSION} AlmaLinux 10 image" \
-              --notes "LatticeVE K3s ${K3S_VERSION} AlmaLinux 10 Firecracker rootfs and image catalog manifest." \
+              --title "K3s ${K3S_VERSION} AlmaLinux 10 images (amd64 + arm64)" \
+              --notes "LatticeVE K3s ${K3S_VERSION} AlmaLinux 10 Firecracker rootfs images (amd64 + arm64) and image catalog manifest." \
               --target "$GITHUB_SHA"
           fi
           gh release upload "$RELEASE_TAG" \
-            "$rootfs" manifest.json index.json SHA256SUMS SHA256SUMS.sigstore.json SHA256SUMS.sig SHA256SUMS.pem \
+            "$rootfs_amd64" "$rootfs_arm64" manifest.json index.json SHA256SUMS SHA256SUMS.sigstore.json SHA256SUMS.sig SHA256SUMS.pem \
             --clobber
 
           # Keep GitHub's "latest" release pointing at the newest K3s version,

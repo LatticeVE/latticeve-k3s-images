@@ -31,7 +31,8 @@ jobs:
       - name: Vet and cross-compile callback binary
         run: |
           go vet latticeve-k3s-callback.go
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/latticeve-k3s-callback latticeve-k3s-callback.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/latticeve-k3s-callback-amd64 latticeve-k3s-callback.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/latticeve-k3s-callback-arm64 latticeve-k3s-callback.go
 
       - name: Smoke-test generate-manifest.sh
         run: |
@@ -39,11 +40,21 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           truncate -s 512 "$tmp/rootfs.ext4"
           printf 'dummy-kernel' > "$tmp/vmlinux"
-          K3S_VERSION="v1.37.4+k3s1" \
-          ROOTFS_PATH="$tmp/rootfs.ext4" \
-          ROOTFS_URL="https://example.invalid/rootfs.ext4" \
-          KERNEL_VERSION="6.1.155" \
-          KERNEL_PATH="$tmp/vmlinux" \
-          KERNEL_URL="https://example.invalid/vmlinux" \
-            ./generate-manifest.sh > "$tmp/manifest.json"
-          jq -e '.schema == 1 and (.images | length == 1) and (.images[0].rootfs.size_bytes % 512 == 0) and (.images[0].rootfs.sha256 | length == 64)' "$tmp/manifest.json"
+          for arch in amd64 arm64; do
+            ARCH="$arch" \
+            K3S_VERSION="v1.37.4+k3s1" \
+            ROOTFS_PATH="$tmp/rootfs.ext4" \
+            ROOTFS_URL="https://example.invalid/rootfs-${arch}.ext4" \
+            KERNEL_VERSION="6.18.71" \
+            KERNEL_PATH="$tmp/vmlinux" \
+            KERNEL_URL="https://example.invalid/kernel-${arch}" \
+              ./generate-manifest.sh > "$tmp/manifest-${arch}.json"
+            jq -e --arg arch "$arch" '
+              .schema == 1 and
+              (.images | length == 1) and
+              (.images[0].arch == $arch) and
+              (.images[0].os_type == "linux") and
+              (.images[0].rootfs.size_bytes % 512 == 0) and
+              (.images[0].rootfs.sha256 | length == 64)
+            ' "$tmp/manifest-${arch}.json"
+          done
