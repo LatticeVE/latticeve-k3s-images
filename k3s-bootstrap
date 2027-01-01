@@ -169,6 +169,22 @@ sanargs=""
 for s in $tlssan; do
     sanargs="$sanargs --tls-san $(shell_quote "$s")"
 done
+labels_raw=$(mmds_optional node_labels || true)
+labelargs=""
+if [ -n "$labels_raw" ]; then
+    IFS=',' read -ra labels_array <<< "$labels_raw"
+    for l in "${labels_array[@]}"; do
+        [ -n "$l" ] && labelargs="$labelargs --node-label $(shell_quote "$l")"
+    done
+fi
+taints_raw=$(mmds_optional node_taints || true)
+taintargs=""
+if [ -n "$taints_raw" ]; then
+    IFS=',' read -ra taints_array <<< "$taints_raw"
+    for t in "${taints_array[@]}"; do
+        [ -n "$t" ] && taintargs="$taintargs --node-taint $(shell_quote "$t")"
+    done
+fi
 
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 
@@ -186,7 +202,7 @@ if [ "$role" = "server" ]; then
     fi
     cat > "$tmp_run" <<EOF
 #!/bin/sh
-exec /usr/local/bin/k3s server $mode --token-file /run/k3s/token --write-kubeconfig-mode 600 $fb $nnarg $sanargs $proxy_arg --disable=traefik --disable=local-storage --disable=servicelb
+exec /usr/local/bin/k3s server $mode --token-file /run/k3s/token --write-kubeconfig-mode 600 $fb $nnarg $sanargs $labelargs $taintargs $proxy_arg --disable=traefik --disable=local-storage --disable=servicelb
 EOF
 else
     if [ -z "$server" ]; then
@@ -196,7 +212,7 @@ else
     server_arg=$(shell_quote "$server")
     cat > "$tmp_run" <<EOF
 #!/bin/sh
-exec /usr/local/bin/k3s agent --token-file /run/k3s/token --server $server_arg $nnarg $proxy_arg
+exec /usr/local/bin/k3s agent --token-file /run/k3s/token --server $server_arg $nnarg $labelargs $taintargs $proxy_arg
 EOF
 fi
 chmod 0700 "$tmp_run"
