@@ -234,5 +234,10 @@ dnf --installroot="$R" clean all >/dev/null 2>&1 || true
 content_kb=$(du -sk "$R" | cut -f1)
 rootfs_kb=$(( (content_kb * 125 / 100 + 65536 + 3) / 4 * 4 ))
 rm -f "$OUT"
-mke2fs -q -t ext4 -O ^orphan_file,^metadata_csum_seed -d "$R" "$OUT" "${rootfs_kb}K"
+mke2fs -q -t ext4 -b 4096 -O ^orphan_file,^metadata_csum_seed -d "$R" "$OUT" "${rootfs_kb}K"
+block_size=$(dumpe2fs -h "$OUT" 2>/dev/null | awk -F: '/^Block size:/ {gsub(/[[:space:]]/, "", $2); print $2}')
+if [ "$block_size" != "4096" ]; then
+    echo "expected 4096-byte ext4 block size in $OUT, got '${block_size:-unknown}'" >&2
+    exit 1
+fi
 ls -lh "$OUT"
