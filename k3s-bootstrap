@@ -84,9 +84,9 @@ shell_quote() {
 }
 
 if [ -x /usr/sbin/resize2fs ]; then
-    /usr/sbin/resize2fs /dev/vda || true
+    /usr/sbin/resize2fs /dev/vda || echo "warning: resize2fs /dev/vda failed (rc=$?)" >&2
 elif [ -x /sbin/resize2fs ]; then
-    /sbin/resize2fs /dev/vda || true
+    /sbin/resize2fs /dev/vda || echo "warning: resize2fs /dev/vda failed (rc=$?)" >&2
 fi
 
 ip link set lo up 2>/dev/null || true
