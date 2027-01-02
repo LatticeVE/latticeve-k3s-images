@@ -83,7 +83,9 @@ shell_quote() {
     printf "'"
 }
 
-if [ -x /usr/sbin/resize2fs ]; then
+if [ -x /usr/local/bin/latticeve-k3s-callback ] && /usr/local/bin/latticeve-k3s-callback --grow-rootfs / /dev/vda; then
+    :
+elif [ -x /usr/sbin/resize2fs ]; then
     /usr/sbin/resize2fs /dev/vda || echo "warning: resize2fs /dev/vda failed (rc=$?)" >&2
 elif [ -x /sbin/resize2fs ]; then
     /sbin/resize2fs /dev/vda || echo "warning: resize2fs /dev/vda failed (rc=$?)" >&2

@@ -13,13 +13,19 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
-	mmdsBase       = "http://169.254.169.254"
-	kubeconfigPath = "/etc/rancher/k3s/k3s.yaml"
+	mmdsBase        = "http://169.254.169.254"
+	kubeconfigPath  = "/etc/rancher/k3s/k3s.yaml"
+	ext4IOCResizeFS = uintptr(0x40086610) // _IOW('f', 16, uint64)
+	blkGetSize64    = uintptr(0x80081272) // _IOR(0x12, 114, uint64)
 )
 
 var (
@@ -30,6 +36,20 @@ var (
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	if len(os.Args) >= 2 && os.Args[1] == "--grow-rootfs" {
+		mountPoint := "/"
+		devPath := "/dev/vda"
+		if len(os.Args) >= 3 && os.Args[2] != "" {
+			mountPoint = os.Args[2]
+		}
+		if len(os.Args) >= 4 && os.Args[3] != "" {
+			devPath = os.Args[3]
+		}
+		if err := growRootfs(mountPoint, devPath); err != nil {
+			log.Fatalf("grow-rootfs failed: %v", err)
+		}
+		return
+	}
 	log.Println("latticeve-k3s-callback started")
 
 	mmdsClient := &http.Client{Timeout: 5 * time.Second}
@@ -196,6 +216,55 @@ func newHTTPSClient(caPEM string) (*http.Client, error) {
 			},
 		},
 	}, nil
+}
+
+func blockDeviceSizeBytes(devPath string) (uint64, error) {
+	sysSizePath := filepath.Join("/sys/class/block", filepath.Base(devPath), "size")
+	if raw, err := os.ReadFile(sysSizePath); err == nil {
+		if sectors, parseErr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64); parseErr == nil && sectors > 0 {
+			return sectors * 512, nil
+		}
+	}
+	f, err := os.Open(devPath)
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", devPath, err)
+	}
+	defer f.Close()
+	var sizeBytes uint64
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), blkGetSize64, uintptr(unsafe.Pointer(&sizeBytes))); errno != 0 {
+		return 0, fmt.Errorf("BLKGETSIZE64(%s): %w", devPath, errno)
+	}
+	return sizeBytes, nil
+}
+
+func growRootfs(mountPoint, devPath string) error {
+	devBytes, err := blockDeviceSizeBytes(devPath)
+	if err != nil {
+		return err
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(mountPoint, &st); err != nil {
+		return fmt.Errorf("statfs(%s): %w", mountPoint, err)
+	}
+	if st.Bsize <= 0 {
+		return fmt.Errorf("invalid block size %d for %s", st.Bsize, mountPoint)
+	}
+	blockSize := uint64(st.Bsize)
+	newBlocks := devBytes / blockSize
+	if newBlocks <= st.Blocks {
+		log.Printf("%s already sized at %d blocks (%d MiB)", mountPoint, st.Blocks, (st.Blocks*blockSize)>>20)
+		return nil
+	}
+	f, err := os.Open(mountPoint)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", mountPoint, err)
+	}
+	defer f.Close()
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), ext4IOCResizeFS, uintptr(unsafe.Pointer(&newBlocks))); errno != 0 {
+		return fmt.Errorf("EXT4_IOC_RESIZE_FS(%s -> %d blocks): %w", mountPoint, newBlocks, errno)
+	}
+	log.Printf("grew %s from %d to %d blocks (%d MiB)", mountPoint, st.Blocks, newBlocks, (newBlocks*blockSize)>>20)
+	return nil
 }
 
 func postKubeconfig(client *http.Client, callback, token string, kubeconfig []byte) error {
